@@ -12,6 +12,7 @@ from wakeonlan import send_magic_packet
 from adguard_client import AdGuardClient, AdGuardError
 from ats_client import AtsClient, AtsError
 from auth import AccessManager, AuthUser, verify_telegram_init_data
+from ecoflow_client import EcoflowClient
 from openwrt_client import OpenWrtClient, OpenWrtError
 
 log = logging.getLogger("webapp")
@@ -39,6 +40,7 @@ class WebAppServer:
         dev_mode: bool = False,
         dev_user_id: Optional[int] = None,
         ats_client: Optional[AtsClient] = None,
+        ecoflow_client: Optional[EcoflowClient] = None,
     ):
         self.bot_token = bot_token
         self.access = access_manager
@@ -52,6 +54,7 @@ class WebAppServer:
         self.dev_mode = dev_mode
         self.dev_user_id = dev_user_id
         self.ats = ats_client
+        self.ecoflow = ecoflow_client
         self._server: Optional[asyncio.AbstractServer] = None
 
     async def run_blocking(self, func, *args, **kwargs):
@@ -326,12 +329,13 @@ class WebAppServer:
                 },
             )
 
-        # 2. Home App endpoints (Guest Wi-Fi + AdGuard + ATS Power) - accessible to 'user' and 'admin'
+        # 2. Home App endpoints (Guest Wi-Fi + AdGuard + ATS Power + EcoFlow Delta2) - accessible to 'user' and 'admin'
         if method == "GET" and path == "/api/home":
-            wifi_data, adguard_data, ats_data = await asyncio.gather(
+            wifi_data, adguard_data, ats_data, ecoflow_data = await asyncio.gather(
                 self._fetch_all_wifi_status(),
                 self._fetch_adguard_status(),
                 self._fetch_ats_status(force=False, include_ip=user.is_admin),
+                self._fetch_ecoflow_status(force=False),
             )
             return self._json_response(
                 200,
@@ -340,6 +344,7 @@ class WebAppServer:
                     "wifi": wifi_data,
                     "adguard": adguard_data,
                     "ats": ats_data,
+                    "ecoflow": ecoflow_data,
                 },
             )
 
@@ -348,6 +353,12 @@ class WebAppServer:
                 return self._json_response(400, {"ok": False, "error": "АВР не настроен"})
             ats_data = await self._fetch_ats_status(force=user.is_admin, include_ip=user.is_admin)
             return self._json_response(200, {"ok": ats_data.get("ok", False), "ats": ats_data})
+
+        if method == "POST" and path == "/api/ecoflow/check":
+            if self.ecoflow is None or not self.ecoflow.cfg.enabled:
+                return self._json_response(400, {"ok": False, "error": "Delta2 не настроена"})
+            ef_data = await self._fetch_ecoflow_status(force=True)
+            return self._json_response(200, {"ok": ef_data.get("ok", False), "ecoflow": ef_data})
 
         if method == "POST" and path == "/api/wifi/toggle":
             action = str(body.get("action") or "").lower()
@@ -549,6 +560,11 @@ class WebAppServer:
         if self.ats is None or not self.ats.cfg.enabled:
             return {"configured": False}
         return await self.run_blocking(self.ats.get_miniapp_snapshot, force, include_ip)
+
+    async def _fetch_ecoflow_status(self, force: bool = False) -> Dict[str, Any]:
+        if self.ecoflow is None or not self.ecoflow.cfg.enabled:
+            return {"configured": False}
+        return await self.run_blocking(self.ecoflow.get_miniapp_snapshot, force)
 
     async def _fetch_network_overview(self) -> Dict[str, Any]:
         routers_metrics: Dict[str, Any] = {}

@@ -670,22 +670,22 @@ def _check_ats_and_witnesses(
         if sw1 is False:
             result["active_source"] = "B"
             result["state_code"] = "SOURCE_B_FORCED"
-            result["reason"] = "АВР онлайн (Source A физически есть), но DP 1 = False (принудительно выбран Source B)"
+            result["reason"] = "АВР онлайн (DTEK физически есть), но DP 1 = False (принудительно выбран Source B — УК)"
         else:
             result["active_source"] = "A"
             result["state_code"] = "SOURCE_A"
             if result["enforced_to_source_a"]:
-                result["reason"] = "АВР онлайн -> автоматически переключен с B на Source A (DP 1: False -> True)"
+                result["reason"] = "АВР онлайн -> автоматически переключен с УК на Source A (DTEK)"
             else:
-                result["reason"] = "АВР онлайн -> активен основной ввод Source A"
+                result["reason"] = "АВР онлайн -> активен основной ввод Source A (DTEK)"
     else:
         online_labels = [w["label"].upper() for w in result["witnesses"] if w["online"]]
         if online_labels:
             result["active_source"] = "B"
             result["state_code"] = "SOURCE_B"
             result["reason"] = (
-                f"АВР офлайн (нет Source A), фазы после АВР онлайн "
-                f"[{', '.join(online_labels)}] -> активен резервный ввод Source B"
+                f"АВР офлайн (нет DTEK), фазы после АВР онлайн "
+                f"[{', '.join(online_labels)}] -> активен резерв Source B (УК)"
             )
         else:
             result["active_source"] = "NONE"
@@ -818,8 +818,8 @@ class AtsClient:
             raw = self.poll_sync(force=True)
         src = raw.get("active_source")
         header = {
-            "A": "🟢 Питание: SOURCE A (Основной ввод / Город)",
-            "B": "🟡 Питание: SOURCE B (Резервный ввод)",
+            "A": "🟢 Питание: Source A (DTEK)",
+            "B": "🟡 Питание: Source B (Управ. компания)",
             "NONE": "🔴 Питание: НЕТ СВЯЗИ / ОБА ВВОДА ОБЕСТОЧЕНЫ",
         }.get(src, f"⚡ Питание: {src}")
 
@@ -836,7 +836,7 @@ class AtsClient:
             rtt_part = f" ({ats_info.get('rtt_ms')} мс)" if ats_info.get("rtt_ms") is not None else ""
             lines.append(f"🔌 АВР{ip_suffix}: онлайн{rtt_part}{dp_details}")
         else:
-            lines.append(f"🔌 АВР{ip_suffix}: офлайн (ввод Source A обесточен)")
+            lines.append(f"🔌 АВР{ip_suffix}: офлайн (ввод DTEK обесточен)")
 
         witnesses = raw.get("witnesses") or []
         if witnesses:

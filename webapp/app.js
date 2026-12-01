@@ -15,15 +15,12 @@
     wifi: null,
     adguard: null,
     ats: null,
+    ecoflow: null,
     adguardTimerInterval: null,
     adguardRemainingSec: 0,
     routers: [],
-    clients: [],
     wolHosts: [],
-    clientFilter: "online",
-    clientSearch: "",
     unifi: null,
-    unifiClientSearch: "",
     dtek: null,
     adminUsers: [],
   };
@@ -32,17 +29,12 @@
     home: {
       icon: "🏠",
       title: "Домашний пульт",
-      subtitle: "Гостевой Wi-Fi и защита AdGuard Home",
+      subtitle: "Питание, Wi-Fi и защита AdGuard Home",
     },
     network: {
       icon: "📡",
-      title: "Сеть и Устройства",
-      subtitle: "Мониторинг OpenWrt, клиенты и WOL",
-    },
-    unifi: {
-      icon: "🛜",
-      title: "UniFi Controller",
-      subtitle: "Точки доступа, SSID, сигнал клиентов и PoE",
+      title: "Сеть и WOL",
+      subtitle: "Роутеры OpenWrt, WOL и UniFi Controller",
     },
     dtek: {
       icon: "⚡",
@@ -266,9 +258,9 @@
       if (snap.wifi !== undefined) state.wifi = snap.wifi;
       if (snap.adguard !== undefined) state.adguard = snap.adguard;
       if (snap.ats !== undefined) state.ats = snap.ats;
+      if (snap.ecoflow !== undefined) state.ecoflow = snap.ecoflow;
     }
     if (snap.routers !== undefined) state.routers = snap.routers || [];
-    if (snap.clients !== undefined) state.clients = snap.clients || [];
     if (snap.wol_hosts !== undefined) state.wolHosts = snap.wol_hosts || [];
     if (snap.unifi !== undefined) {
       if (state.unifi && state.unifi.devices && snap.unifi && snap.unifi.devices === undefined) {
@@ -286,7 +278,6 @@
     if (state.user && state.user.is_admin && snap.routers !== undefined) {
       state.scopedApp = null;
       $("nav-tab-network").hidden = false;
-      $("nav-tab-unifi").hidden = !(state.unifi && state.unifi.configured);
       $("nav-tab-dtek").hidden = !(state.dtek && state.dtek.configured);
       $("nav-tab-admin").hidden = false;
       $("bottom-nav").hidden = false;
@@ -296,7 +287,6 @@
     $("app-subtitle").textContent = `🔒 Без эндпоинта${age ? " • " + age : ""}`;
     if (state.activeTab === "home") renderHome();
     else if (state.activeTab === "network") renderNetwork();
-    else if (state.activeTab === "unifi") renderUnifi();
     else if (state.activeTab === "dtek") renderDtek();
     else if (state.activeTab === "admin") renderAdmin();
   }
@@ -535,22 +525,23 @@
   }
 
   function detectInitialApp() {
-    const validTabs = ["home", "network", "unifi", "dtek", "admin"];
-    const path = window.location.pathname.replace(/^\/+|\/+$/g, "");
+    const validTabs = ["home", "network", "dtek", "admin"];
+    const normalizeTab = (t) => (t === "unifi" ? "network" : t);
+    const path = normalizeTab(window.location.pathname.replace(/^\/+|\/+$/g, ""));
     if (validTabs.includes(path)) {
       return path;
     }
     const params = new URLSearchParams(window.location.search);
-    const qApp = params.get("app") || params.get("mode") || params.get("tab");
+    const qApp = normalizeTab(params.get("app") || params.get("mode") || params.get("tab"));
     if (validTabs.includes(qApp)) {
       return qApp;
     }
     const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
-    const hApp = hashParams.get("app");
+    const hApp = normalizeTab(hashParams.get("app"));
     if (validTabs.includes(hApp)) {
       return hApp;
     }
-    const startParam = tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param;
+    const startParam = normalizeTab(tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param);
     if (validTabs.includes(startParam)) {
       return startParam;
     }
@@ -602,7 +593,8 @@
   // ---------------- Screen & Tab Switching ----------------
   async function switchTab(tabName) {
     if (!state.user || !state.user.is_authorized) return;
-    if ((tabName === "network" || tabName === "unifi" || tabName === "dtek" || tabName === "admin") && !state.user.is_admin) {
+    if (tabName === "unifi") tabName = "network";
+    if ((tabName === "network" || tabName === "dtek" || tabName === "admin") && !state.user.is_admin) {
       tabName = "home";
     }
     state.activeTab = tabName;
@@ -620,7 +612,6 @@
     $("screen-unauthorized").hidden = true;
     $("screen-home").hidden = tabName !== "home";
     $("screen-network").hidden = tabName !== "network";
-    $("screen-unifi").hidden = tabName !== "unifi";
     $("screen-dtek").hidden = tabName !== "dtek";
     $("screen-admin").hidden = tabName !== "admin";
 
@@ -639,7 +630,6 @@
       }
       if (state.activeTab === "home") renderHome();
       else if (state.activeTab === "network") renderNetwork();
-      else if (state.activeTab === "unifi") renderUnifi();
       else if (state.activeTab === "dtek") renderDtek();
       else if (state.activeTab === "admin") renderAdmin();
       return;
@@ -653,15 +643,15 @@
         state.wifi = res.wifi;
         state.adguard = res.adguard;
         if (res.ats !== undefined) state.ats = res.ats;
+        if (res.ecoflow !== undefined) state.ecoflow = res.ecoflow;
         renderHome();
       } else if (state.activeTab === "network") {
         const res = await apiCall("/api/network");
         state.routers = res.routers || [];
-        state.clients = res.clients || [];
         state.wolHosts = res.wol_hosts || [];
         renderNetwork();
-      } else if (state.activeTab === "unifi") {
-        renderUnifi();
+      } else if (state.activeTab === "dtek") {
+        renderDtek();
       } else if (state.activeTab === "admin") {
         const res = await apiCall("/api/admin/users");
         state.adminUsers = res.users || [];
@@ -677,6 +667,7 @@
   // ---------------- Render: HOME APP ----------------
   function renderHome() {
     renderAtsSection(state.ats);
+    renderEcoflowSection(state.ecoflow);
     renderWifiSection(state.wifi);
     renderAdguardSection(state.adguard);
   }
@@ -710,19 +701,19 @@
 
     if (ats.source === "A") {
       badge.className = "status-badge status-on";
-      badge.textContent = "🟢 Source A (Сеть)";
-      sub.textContent = `Основной ввод активен${durStr}`;
+      badge.textContent = "🟢 Source A (DTEK)";
+      sub.textContent = `Ввод DTEK активен${durStr}`;
     } else if (ats.source === "B") {
       badge.className = "status-badge status-warn";
-      badge.textContent = "🟡 Source B (Резерв)";
+      badge.textContent = "🟡 Source B (УК)";
       sub.textContent =
         ats.state_code === "SOURCE_B_FORCED"
-          ? `Принудительный резерв (сеть есть)${durStr}`
-          : `АВР офлайн, фазы ниже онлайн -> резерв${durStr}`;
+          ? `Принудительно УК (DTEK есть)${durStr}`
+          : `Нет DTEK, питание от УК${durStr}`;
     } else {
       badge.className = "status-badge status-err";
       badge.textContent = "🔴 Офлайн";
-      sub.textContent = `АВР и фазы ниже недоступны${durStr}`;
+      sub.textContent = `DTEK и УК недоступны${durStr}`;
     }
 
     const phases = Array.isArray(ats.phases) ? ats.phases : [];
@@ -785,6 +776,122 @@
       }
       haptic("success");
       showToast("Статус АВР и фаз обновлён ⚡");
+    } catch (err) {
+      haptic("error");
+      showToast(err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function formatRemainMinutes(mins) {
+    if (mins === null || mins === undefined || mins <= 0) return "—";
+    const mTotal = Math.round(Number(mins));
+    const h = Math.floor(mTotal / 60);
+    const m = mTotal % 60;
+    if (h >= 24) {
+      const d = Math.floor(h / 24);
+      return `${d}д ${h % 24}ч`;
+    }
+    if (h > 0) return `${h}ч ${m}м`;
+    return `${m}м`;
+  }
+
+  function renderEcoflowSection(ef) {
+    const card = $("ecoflow-card");
+    if (!card) return;
+    if (!ef || !ef.configured) {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+
+    const titleEl = $("ecoflow-title");
+    const sub = $("ecoflow-subtitle");
+    const badge = $("ecoflow-status-badge");
+    const progWrap = $("ecoflow-progress-wrap");
+    const socBar = $("ecoflow-soc-bar");
+    const statsGrid = $("ecoflow-stats-grid");
+
+    if (titleEl) titleEl.textContent = ef.name || "Delta2";
+
+    if (!ef.ok) {
+      badge.className = "status-badge status-err";
+      badge.textContent = "Офлайн";
+      sub.textContent = ef.error || "Нет связи с go-ecoflow-exporter";
+      progWrap.hidden = true;
+      statsGrid.hidden = true;
+      return;
+    }
+
+    const soc = ef.soc;
+    const socNum = soc !== null && soc !== undefined ? Number(soc) : null;
+    if (socNum !== null) {
+      badge.className =
+        "status-badge " +
+        (socNum >= 50 ? "status-on" : socNum >= 20 ? "status-warn" : "status-err");
+      badge.textContent = `${socNum}%`;
+      progWrap.hidden = false;
+      socBar.style.width = `${Math.max(0, Math.min(100, socNum))}%`;
+      socBar.style.background =
+        socNum >= 50
+          ? "var(--success-color)"
+          : socNum >= 20
+            ? "var(--warning-color)"
+            : "var(--danger-color)";
+    } else {
+      badge.className = "status-badge status-neutral";
+      badge.textContent = "—";
+      progWrap.hidden = true;
+    }
+
+    const stText =
+      ef.state === "charging"
+        ? "⚡ Заряжается"
+        : ef.state === "discharging"
+          ? "🔋 Питает нагрузку"
+          : "⏸️ Ожидание";
+    const tempPart = ef.temp_c !== null && ef.temp_c !== undefined ? ` • ${ef.temp_c}°C` : "";
+    sub.textContent = `${stText}${tempPart}`;
+
+    statsGrid.hidden = false;
+    $("ecoflow-in-w").textContent =
+      ef.in_w !== null && ef.in_w !== undefined ? `${ef.in_w} Вт` : "—";
+    $("ecoflow-out-w").textContent =
+      ef.out_w !== null && ef.out_w !== undefined ? `${ef.out_w} Вт` : "—";
+    $("ecoflow-remain").textContent = formatRemainMinutes(ef.remain_min);
+
+    const hasSplit =
+      (ef.main_soc !== null && ef.main_soc !== undefined) ||
+      (ef.extra_soc !== null && ef.extra_soc !== undefined);
+    const batBox = $("ecoflow-batteries-box");
+    if (hasSplit) {
+      batBox.hidden = false;
+      const mStr = ef.main_soc !== null && ef.main_soc !== undefined ? `${ef.main_soc}%` : "—";
+      const eStr = ef.extra_soc !== null && ef.extra_soc !== undefined ? `${ef.extra_soc}%` : "—";
+      $("ecoflow-batteries").textContent = `${mStr} / ${eStr}`;
+      $("ecoflow-batteries-label").textContent = "Осн. / Доп.";
+    } else {
+      batBox.hidden = true;
+    }
+  }
+
+  async function handleEcoflowCheck() {
+    if (state.serverless) {
+      sendServerlessCommand({ action: "ecoflow_check" });
+      return;
+    }
+    const btn = $("btn-ecoflow-check");
+    if (btn) btn.disabled = true;
+    haptic("light");
+    try {
+      const res = await apiCall("/api/ecoflow/check", { method: "POST" });
+      if (res.ecoflow) {
+        state.ecoflow = res.ecoflow;
+        renderEcoflowSection(state.ecoflow);
+      }
+      haptic("success");
+      showToast("Данные Delta2 обновлены 🔋");
     } catch (err) {
       haptic("error");
       showToast(err.message);
@@ -1062,7 +1169,7 @@
   function renderNetwork() {
     renderRoutersMonitoring();
     renderWolSection();
-    renderClientsList();
+    renderUnifi();
   }
 
   function renderRoutersMonitoring() {
@@ -1221,146 +1328,22 @@
     });
   }
 
-  function renderClientsList() {
-    const container = $("network-clients-list");
-    const sub = $("clients-count-subtitle");
-    const onlineTotal = state.clients.filter((c) => c.online).length;
-    sub.textContent = `Онлайн: ${onlineTotal} • Всего: ${state.clients.length}`;
-
-    const q = state.clientSearch.trim().toLowerCase();
-    const filtered = state.clients.filter((c) => {
-      if (state.clientFilter === "online" && !c.online) return false;
-      if (!q) return true;
-      return (
-        (c.hostname || "").toLowerCase().includes(q) ||
-        (c.ip || "").toLowerCase().includes(q) ||
-        (c.mac || "").toLowerCase().includes(q) ||
-        (c.essid || "").toLowerCase().includes(q) ||
-        (c.ap_name || "").toLowerCase().includes(q)
-      );
-    });
-
-    if (!filtered.length) {
-      container.innerHTML = `<div class="item-meta" style="padding: 8px 2px;">Клиенты не найдены</div>`;
-      return;
-    }
-
-    container.innerHTML = filtered
-      .map((c) => {
-        const isWifi = Boolean(c.essid || (c.signal_dbm !== undefined && c.signal_dbm !== null));
-        let connBadge = "";
-        if (isWifi && c.signal_dbm !== undefined && c.signal_dbm !== null) {
-          const s = Number(c.signal_dbm);
-          const cls = s >= -65 ? "status-on" : s >= -75 ? "status-warn" : "status-err";
-          connBadge = `<span class="status-badge ${cls}">📶 ${s} dBm</span>`;
-        } else if (isWifi) {
-          connBadge = `<span class="status-badge status-on">📶 Wi-Fi</span>`;
-        } else {
-          connBadge = `<span class="status-badge status-off">🔌 LAN</span>`;
-        }
-
-        const blockBadge = c.blocked
-          ? `<span class="status-badge status-err">🚫 Заблокирован</span>`
-          : "";
-
-        const wifiDetail = c.essid
-          ? `${escapeHtml(c.essid)}${c.ap_name ? " → <strong>" + escapeHtml(c.ap_name) + "</strong>" : ""} • `
-          : "";
-
-        return `
-          <div class="list-item">
-            <div class="list-item-row" style="align-items:flex-start;gap:10px;">
-              <div style="min-width:0;flex:1;">
-                <div class="item-title" style="flex-wrap:wrap;gap:6px;">
-                  <span class="dot ${c.online ? "dot-online" : "dot-offline"}"></span>
-                  <span style="word-break:break-all;">${escapeHtml(c.hostname)}</span>
-                  ${connBadge}
-                  ${blockBadge}
-                </div>
-                <div class="item-meta" style="margin-top:4px;">
-                  ${wifiDetail}${escapeHtml(c.ip)} • <code>${escapeHtml(c.mac)}</code>
-                </div>
-              </div>
-              <div style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end;">
-                ${
-                  isWifi && c.online
-                    ? `<button class="btn btn-sm btn-secondary"
-                        data-c-kick="${escapeHtml(c.mac)}"
-                        data-c-name="${escapeHtml(c.hostname)}"
-                        title="Переподключить Wi-Fi">🔄 Kick</button>`
-                    : ""
-                }
-                ${
-                  !c.online
-                    ? `<button class="btn btn-sm btn-primary"
-                        data-c-wol="${escapeHtml(c.mac)}"
-                        data-c-name="${escapeHtml(c.hostname)}"
-                        title="Wake-on-LAN">⚡ WOL</button>`
-                    : ""
-                }
-                <button class="btn btn-sm ${c.blocked ? "btn-success" : "btn-danger-soft"}"
-                  data-c-block="${escapeHtml(c.mac)}"
-                  data-c-name="${escapeHtml(c.hostname)}"
-                  data-c-block-state="${c.blocked ? "false" : "true"}">
-                  ${c.blocked ? "✅ Разблок" : "🚫 Блок"}
-                </button>
-              </div>
-            </div>
-          </div>
-        `;
-      })
-      .join("");
-
-    container.querySelectorAll("[data-c-kick]").forEach((btn) => {
-      btn.onclick = () =>
-        sendServerlessCommand({
-          action: "client_kick",
-          mac: btn.dataset.cKick,
-          hostname: btn.dataset.cName,
-        });
-    });
-
-    container.querySelectorAll("[data-c-wol]").forEach((btn) => {
-      btn.onclick = () =>
-        sendServerlessCommand({
-          action: "client_wol",
-          mac: btn.dataset.cWol,
-          hostname: btn.dataset.cName,
-        });
-    });
-
-    container.querySelectorAll("[data-c-block]").forEach((btn) => {
-      btn.onclick = async () => {
-        const cname = btn.dataset.cName;
-        const shouldBlock = btn.dataset.cBlockState === "true";
-        if (shouldBlock) {
-          const ok = await askConfirm(
-            `Заблокировать интернет для ${cname}?`,
-            `Устройству «${cname}» (${btn.dataset.cBlock}) будет заблокирован доступ в интернет на роутере OpenWrt.`
-          );
-          if (!ok) return;
-        }
-        sendServerlessCommand({
-          action: "client_block",
-          mac: btn.dataset.cBlock,
-          hostname: cname,
-          block: shouldBlock,
-        });
-      };
-    });
-  }
-
-  // ---------------- Render: UNIFI CONTROLLER APP ----------------
+  // ---------------- Render: UNIFI CONTROLLER (inside Network & WOL) ----------------
   function renderUnifi() {
     const u = state.unifi;
+    const wlansCard = $("network-unifi-wlans-card");
+    const devsCard = $("network-unifi-devices-card");
     const wlansEl = $("unifi-wlans-list");
     const devsEl = $("unifi-devices-list");
 
     if (!u || !u.configured) {
-      wlansEl.innerHTML = `<div class="item-meta">Секция unifi не настроена в settings.yaml</div>`;
-      devsEl.innerHTML = `<div class="item-meta">Нет данных</div>`;
+      if (wlansCard) wlansCard.hidden = true;
+      if (devsCard) devsCard.hidden = true;
       return;
     }
+
+    if (wlansCard) wlansCard.hidden = false;
+    if (devsCard) devsCard.hidden = false;
 
     if (!u.ok) {
       const errMsg = escapeHtml(u.error || "Ошибка подключения к UniFi Controller");
@@ -1835,6 +1818,11 @@
       atsCheckBtn.onclick = () => handleAtsCheck();
     }
 
+    const efCheckBtn = $("btn-ecoflow-check");
+    if (efCheckBtn) {
+      efCheckBtn.onclick = () => handleEcoflowCheck();
+    }
+
     $("btn-wifi-all-on").onclick = () => handleWifiToggle("on", "all");
     $("btn-wifi-all-off").onclick = () => handleWifiToggle("off", "all");
 
@@ -1844,29 +1832,6 @@
       btn.onclick = () =>
         handleAdguardToggle(false, Number(btn.dataset.agOff || 10));
     });
-
-    document.querySelectorAll("[data-client-filter]").forEach((btn) => {
-      btn.onclick = () => {
-        state.clientFilter = btn.dataset.clientFilter;
-        document.querySelectorAll("[data-client-filter]").forEach((b) =>
-          b.classList.toggle("active", b.dataset.clientFilter === state.clientFilter)
-        );
-        renderClientsList();
-      };
-    });
-
-    $("client-search-input").oninput = (e) => {
-      state.clientSearch = e.target.value || "";
-      renderClientsList();
-    };
-
-    const unifiSearchEl = $("unifi-client-search");
-    if (unifiSearchEl) {
-      unifiSearchEl.oninput = (e) => {
-        state.unifiClientSearch = e.target.value || "";
-        renderUnifiClientsList();
-      };
-    }
 
     $("add-user-form").onsubmit = async (e) => {
       e.preventDefault();
@@ -1927,7 +1892,6 @@
   function denyAccess(title, description, tgUserId = null) {
     $("screen-home").hidden = true;
     $("screen-network").hidden = true;
-    $("screen-unifi").hidden = true;
     $("screen-dtek").hidden = true;
     $("screen-admin").hidden = true;
     $("bottom-nav").hidden = true;
@@ -1974,7 +1938,6 @@
 
     if (state.user.is_admin) {
       $("nav-tab-network").hidden = false;
-      $("nav-tab-unifi").hidden = !(state.unifi && state.unifi.configured);
       $("nav-tab-dtek").hidden = !(state.dtek && state.dtek.configured);
       $("nav-tab-admin").hidden = false;
       $("bottom-nav").hidden = false;
@@ -2031,8 +1994,8 @@
         state.wifi = snapshot.wifi || null;
         state.adguard = snapshot.adguard || null;
         state.ats = snapshot.ats || null;
+        state.ecoflow = snapshot.ecoflow || null;
         state.routers = snapshot.routers || [];
-        state.clients = snapshot.clients || [];
         state.wolHosts = snapshot.wol_hosts || [];
         state.unifi = snapshot.unifi || null;
         state.dtek = snapshot.dtek || null;

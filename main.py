@@ -15,6 +15,7 @@ from adguard_client import AdGuardClient, AdGuardConfig, AdGuardError
 from ats_client import AtsClient, AtsError, build_ats_config_from_settings_or_env
 from auth import AccessManager
 from dtek_client import DtekClient, DtekConfig, DtekError
+from ecoflow_client import EcoflowClient, build_ecoflow_config
 from openwrt_client import OpenWrtClient, RouterConfig, OpenWrtError
 from rpc_bridge import ServerlessRpcBridge, derive_rpc_credentials
 from state_codec import (
@@ -115,6 +116,9 @@ if dtek_cfg.get("enabled", True):
 ats_parsed_cfg = build_ats_config_from_settings_or_env(settings.get("ats"), BASE_DIR)
 ATS: Optional[AtsClient] = AtsClient(ats_parsed_cfg) if ats_parsed_cfg else None
 
+ecoflow_parsed_cfg = build_ecoflow_config(settings.get("ecoflow"))
+ECOFLOW: Optional[EcoflowClient] = EcoflowClient(ecoflow_parsed_cfg) if ecoflow_parsed_cfg else None
+
 BOT_TOKEN: str = settings["bot_token"]
 wake_on_lan_hosts: Dict[str, Dict[str, str]] = settings["wake_on_lan_hosts"] or {}
 ADMIN_USER_IDS: Set[int] = {int(x) for x in (settings.get("admin_user_ids") or [])}
@@ -181,6 +185,7 @@ webapp_server = WebAppServer(
     dev_mode=WEBAPP_DEV_MODE,
     dev_user_id=WEBAPP_DEV_USER_ID,
     ats_client=ATS,
+    ecoflow_client=ECOFLOW,
 )
 
 
@@ -218,6 +223,7 @@ async def build_user_state_tokens(
         unifi=UNIFI,
         dtek=DTEK,
         ats=ATS,
+        ecoflow=ECOFLOW,
         rpc_creds=RPC_CREDS,
     )
     combined_tok = encode_combined_snapshot_with_budget(
@@ -247,7 +253,7 @@ async def handle_rpc_request(req_data: Dict[str, Any]) -> Dict[str, Any]:
     if action and action != "get_state":
         msg = await execute_miniapp_command(user_id, req_data)
 
-    home_actions = {"wifi_toggle", "adguard_toggle", "ats_check", "ats_power_on_mode"}
+    home_actions = {"wifi_toggle", "adguard_toggle", "ats_check", "ats_power_on_mode", "ecoflow_check"}
     snap_scope = (
         "home"
         if action in home_actions or (action == "refresh_state" and req_data.get("tab") == "home")
@@ -267,6 +273,7 @@ async def handle_rpc_request(req_data: Dict[str, Any]) -> Dict[str, Any]:
         unifi=UNIFI,
         dtek=DTEK,
         ats=ATS,
+        ecoflow=ECOFLOW,
         rpc_creds=RPC_CREDS,
         scope=snap_scope,
     )
@@ -300,13 +307,26 @@ async def execute_miniapp_command(user_id: int, payload: Dict[str, Any]) -> str:
             total_w = (raw.get("totals") or {}).get("total_power_W")
             w_part = f" • {total_w} Вт" if total_w is not None else ""
             if src == "A":
-                extra = " (возвращен с B на A)" if raw.get("enforced_to_source_a") else ""
-                return f"🟢 АВР: Source A (Сеть){extra}{w_part}"
+                extra = " (возвращен с УК на DTEK)" if raw.get("enforced_to_source_a") else ""
+                return f"🟢 АВР: Source A (DTEK){extra}{w_part}"
             if src == "B":
-                return f"🟡 АВР: Source B (Резерв){w_part}"
+                return f"🟡 АВР: Source B (Управ. компания){w_part}"
             return "🔴 АВР и фазы ниже офлайн"
         except Exception as e:
             return f"❌ Ошибка опроса АВР: {e}"
+
+    if action == "ecoflow_check":
+        if ECOFLOW is None or not ECOFLOW.cfg.enabled:
+            return "⚠️ Delta2 (EcoFlow) не настроена."
+        try:
+            data = await run_blocking(ECOFLOW.fetch_sync, True)
+            soc = data.get("soc")
+            soc_str = f"{soc:g}%" if soc is not None else "—"
+            in_w = data.get("in_w") if data.get("in_w") is not None else "—"
+            out_w = data.get("out_w") if data.get("out_w") is not None else "—"
+            return f"🔋 {data.get('name', 'Delta2')}: {soc_str} • Вход {in_w} Вт / Выход {out_w} Вт"
+        except Exception as e:
+            return f"❌ Ошибка опроса Delta2: {e}"
 
     # 1. Guest Wi-Fi Toggle (allowed for 'user' and 'admin')
     # Supports target: "all" (both OpenWrt + UniFi guest), "openwrt" (all OpenWrt routers), "unifi" (all UniFi guest WLANs), or a specific router name
@@ -647,22 +667,13 @@ def build_bot_application():
                             url=_app_url("network", tokens.get("network", home_tok))
                         ),
                     ),
-                ]
-                if UNIFI is not None and "unifi" in tokens:
-                    inline_admin_row.append(
-                        InlineKeyboardButton(
-                            "🛜 UniFi (App)",
-                            web_app=WebAppInfo(url=_app_url("unifi", tokens["unifi"])),
-                        )
-                    )
-                inline_admin_row.append(
                     InlineKeyboardButton(
                         "🔐 Доступ (App)",
                         web_app=WebAppInfo(
                             url=_app_url("admin", tokens.get("admin", home_tok))
                         ),
-                    )
-                )
+                    ),
+                ]
                 button_rows.append(inline_admin_row)
 
         menu_row = [
@@ -871,6 +882,19 @@ def build_bot_application():
             text = ATS.format_chat_message(raw, include_ip=True)
         except Exception as e:
             text = f"❌ Ошибка опроса АВР: {e}"
+        await update.message.reply_text(text)
+
+    async def cmd_ecoflow(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not await ensure_authorized(update):
+            return
+        if ECOFLOW is None or not ECOFLOW.cfg.enabled:
+            await update.message.reply_text("⚠️ Delta2 не настроена (задайте секцию `ecoflow:` в `settings.yaml`).")
+            return
+        try:
+            data = await run_blocking(ECOFLOW.fetch_sync, True)
+            text = ECOFLOW.format_chat_message(data)
+        except Exception as e:
+            text = f"❌ Ошибка опроса Delta2: {e}"
         await update.message.reply_text(text)
 
     async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1269,9 +1293,9 @@ def build_bot_application():
             dur_str = f"{secs}с"
 
         code_labels = {
-            "SOURCE_A": "Source A (Сеть)",
-            "SOURCE_B": "Source B (Резерв)",
-            "SOURCE_B_FORCED": "Source B (Принудительный)",
+            "SOURCE_A": "Source A (DTEK)",
+            "SOURCE_B": "Source B (Управ. компания)",
+            "SOURCE_B_FORCED": "Source B (УК принудительно)",
             "ALL_OFFLINE": "Оба ввода обесточены",
         }
         old_label = code_labels.get(old_code or "", old_code or "—")
@@ -1285,6 +1309,14 @@ def build_bot_application():
                 await application.bot.send_message(chat_id=admin_id, text=text)
             except Exception as exc:
                 log.warning("Не удалось отправить уведомление АВР админу %s: %s", admin_id, exc)
+
+    async def _notify_admins_ecoflow_low(application: Application, data: Dict[str, Any]) -> None:
+        text = "⚠️ Низкий заряд батареи!\n\n" + ECOFLOW.format_chat_message(data)
+        for admin_id in sorted(ADMIN_USER_IDS):
+            try:
+                await application.bot.send_message(chat_id=admin_id, text=text)
+            except Exception as exc:
+                log.warning("Не удалось отправить уведомление Delta2 админу %s: %s", admin_id, exc)
 
     async def post_init(application: Application) -> None:
         nonlocal rpc_bridge_instance
@@ -1308,6 +1340,11 @@ def build_bot_application():
                     application, raw, old_code, dur
                 ),
             )
+        if ECOFLOW is not None and ECOFLOW.cfg.enabled:
+            ECOFLOW.start_background_monitor(
+                executor=_executor,
+                on_low_battery=lambda data: _notify_admins_ecoflow_low(application, data),
+            )
         try:
             # Ensure no global WebApp menu button is exposed to unauthorized users
             await application.bot.set_chat_menu_button(menu_button=MenuButtonDefault())
@@ -1315,6 +1352,8 @@ def build_bot_application():
             log.debug("Could not reset default chat menu button: %s", e)
 
     async def post_shutdown(application: Application) -> None:
+        if ECOFLOW is not None:
+            await ECOFLOW.stop_background_monitor()
         if ATS is not None:
             await ATS.stop_background_monitor()
         if rpc_bridge_instance is not None:
@@ -1340,6 +1379,8 @@ def build_bot_application():
     app.add_handler(CommandHandler("dtek", cmd_dtek))
     app.add_handler(CommandHandler("ats", cmd_ats))
     app.add_handler(CommandHandler("power", cmd_ats))
+    app.add_handler(CommandHandler("ecoflow", cmd_ecoflow))
+    app.add_handler(CommandHandler("delta2", cmd_ecoflow))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, on_webapp_data))

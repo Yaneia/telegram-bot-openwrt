@@ -12,6 +12,7 @@ from adguard_client import AdGuardClient
 from ats_client import AtsClient
 from auth import AccessManager
 from dtek_client import DtekClient
+from ecoflow_client import EcoflowClient
 from openwrt_client import OpenWrtClient
 from unifi_client import UniFiClient
 
@@ -90,6 +91,7 @@ async def build_serverless_snapshot(
     unifi: Optional[UniFiClient] = None,
     dtek: Optional[DtekClient] = None,
     ats: Optional[AtsClient] = None,
+    ecoflow: Optional[EcoflowClient] = None,
     rpc_creds: Optional[Dict[str, str]] = None,
     scope: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -162,12 +164,19 @@ async def build_serverless_snapshot(
             return {"configured": False}
         return await run_blocking(ats.get_miniapp_snapshot, False, is_admin)
 
+    async def _fetch_ecoflow():
+        if ecoflow is None or not ecoflow.cfg.enabled:
+            return {"configured": False}
+        return await run_blocking(ecoflow.get_miniapp_snapshot, False)
+
     tasks = [_fetch_wifi(n, c) for n, c in router_clients.items()]
     ag_task = asyncio.create_task(_fetch_ag())
     ats_task = asyncio.create_task(_fetch_ats())
+    ef_task = asyncio.create_task(_fetch_ecoflow())
     await asyncio.gather(*tasks)
     adguard_data = await ag_task
     ats_data = await ats_task
+    ecoflow_data = await ef_task
 
     ordered_wifi = [routers_wifi[k] for k in sorted(routers_wifi.keys())]
     any_wifi_on = any(r.get("enabled") for r in ordered_wifi if r.get("ok"))
@@ -184,6 +193,7 @@ async def build_serverless_snapshot(
     }
     snapshot["adguard"] = adguard_data
     snapshot["ats"] = ats_data
+    snapshot["ecoflow"] = ecoflow_data
 
     # 1b. If UniFi is configured and user is not admin OR only home-scoped snapshot is requested,
     # fetch only WLANs (1 lightweight HTTP call) instead of full devices + clients scan
@@ -334,8 +344,6 @@ async def build_serverless_snapshot(
             })
 
         snapshot["routers"] = [routers_metrics[k] for k in sorted(routers_metrics.keys())]
-        snapshot["total_clients"] = len(all_clients)
-        snapshot["clients"] = all_clients[:80]
         snapshot["wol_hosts"] = wol_list
         snapshot["admin_users"] = access.list_users()
 
@@ -473,13 +481,14 @@ def split_snapshot_into_app_tokens(
     if snapshot.get("rpc"):
         base["rpc"] = snapshot["rpc"]
 
-    # 1. Home token (OpenWrt Guest Wi-Fi + AdGuard + ATS Power + UniFi Guest WLANs)
+    # 1. Home token (OpenWrt Guest Wi-Fi + AdGuard + ATS Power + EcoFlow Delta2 + UniFi Guest WLANs)
     home_snap: Dict[str, Any] = {
         **base,
         "scope": "home",
         "wifi": snapshot.get("wifi"),
         "adguard": snapshot.get("adguard"),
         "ats": snapshot.get("ats"),
+        "ecoflow": snapshot.get("ecoflow"),
     }
     unifi_raw = snapshot.get("unifi")
     if isinstance(unifi_raw, dict) and unifi_raw.get("configured"):

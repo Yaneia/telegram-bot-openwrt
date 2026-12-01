@@ -87,6 +87,51 @@
         </div>
       </section>
 
+      <!-- EcoFlow Delta2 Card -->
+      <section class="card" id="ecoflow-card" hidden>
+        <div class="card-header">
+          <div class="card-title-group">
+            <span class="section-icon">🔋</span>
+            <div>
+              <h2 class="card-title" id="ecoflow-title">Delta2</h2>
+              <p class="card-subtitle" id="ecoflow-subtitle">Проверка статуса...</p>
+            </div>
+          </div>
+          <span class="status-badge" id="ecoflow-status-badge">—</span>
+        </div>
+
+        <div id="ecoflow-progress-wrap" style="margin-bottom: 12px;" hidden>
+          <div class="progress-bar-wrap" style="height: 8px;">
+            <div class="progress-bar-fill" id="ecoflow-soc-bar" style="width: 0%;"></div>
+          </div>
+        </div>
+
+        <div id="ecoflow-stats-grid" class="stats-grid" hidden>
+          <div class="stat-box">
+            <span class="stat-value" id="ecoflow-in-w">— Вт</span>
+            <span class="stat-label">Вход (IN)</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-value" id="ecoflow-out-w">— Вт</span>
+            <span class="stat-label">Выход (OUT)</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-value" id="ecoflow-remain">—</span>
+            <span class="stat-label">Осталось</span>
+          </div>
+          <div class="stat-box" id="ecoflow-batteries-box">
+            <span class="stat-value" id="ecoflow-batteries">—</span>
+            <span class="stat-label" id="ecoflow-batteries-label">Осн. / Доп.</span>
+          </div>
+        </div>
+
+        <div class="ats-actions-row">
+          <button class="btn btn-secondary btn-block btn-sm" id="btn-ecoflow-check">
+            🔄 Обновить Delta2
+          </button>
+        </div>
+      </section>
+
       <!-- Guest Wi-Fi Card -->
       <section class="card">
         <div class="card-header">
@@ -202,40 +247,8 @@
         <div id="wol-hosts-list" class="stack-list"></div>
       </section>
 
-      <!-- Connected Clients -->
-      <section class="card">
-        <div class="card-header">
-          <div class="card-title-group">
-            <span class="section-icon clients-icon">💻</span>
-            <div>
-              <h2 class="card-title">Клиенты роутера OpenWrt</h2>
-              <p class="card-subtitle" id="clients-count-subtitle">Управление всеми клиентами сети</p>
-            </div>
-          </div>
-          <div class="filter-pills">
-            <button class="pill-btn active" data-client-filter="online">Онлайн</button>
-            <button class="pill-btn" data-client-filter="all">Все</button>
-          </div>
-        </div>
-
-        <div class="search-box">
-          <input
-            type="search"
-            id="client-search-input"
-            class="input-field"
-            placeholder="Поиск по имени, IP, MAC, SSID или AP..."
-            autocomplete="off"
-          />
-        </div>
-
-        <div id="network-clients-list" class="stack-list"></div>
-      </section>
-    </main>
-
-    <!-- MINI APP 2B: UNIFI CONTROLLER (APs/Switches & WLANs) -->
-    <main id="screen-unifi" class="screen" hidden>
-      <!-- UniFi WLANs -->
-      <section class="card">
+      <!-- UniFi WLANs (moved into Network & WOL) -->
+      <section class="card" id="network-unifi-wlans-card" hidden>
         <div class="card-header">
           <div class="card-title-group">
             <span class="section-icon">🛜</span>
@@ -248,13 +261,13 @@
         <div id="unifi-wlans-list" class="stack-list"></div>
       </section>
 
-      <!-- UniFi Access Points & Switches -->
-      <section class="card">
+      <!-- UniFi Access Points & Switches (moved into Network & WOL) -->
+      <section class="card" id="network-unifi-devices-card" hidden>
         <div class="card-header">
           <div class="card-title-group">
             <span class="section-icon">🛸</span>
             <div>
-              <h2 class="card-title">Точки доступа и Свитчи</h2>
+              <h2 class="card-title">Точки доступа и Свитчи UniFi</h2>
               <p class="card-subtitle">Статус, индикаторы LED, PoE-порты и перезагрузка</p>
             </div>
           </div>
@@ -429,10 +442,6 @@
       <button class="nav-tab" data-tab="network" id="nav-tab-network" hidden>
         <span class="nav-icon">📡</span>
         <span class="nav-label">Сеть и WOL</span>
-      </button>
-      <button class="nav-tab" data-tab="unifi" id="nav-tab-unifi" hidden>
-        <span class="nav-icon">🛜</span>
-        <span class="nav-label">UniFi</span>
       </button>
       <button class="nav-tab" data-tab="dtek" id="nav-tab-dtek" hidden>
         <span class="nav-icon">⚡</span>

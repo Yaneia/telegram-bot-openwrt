@@ -72,3 +72,12 @@ ats:
     - label: "c"
       ip: "192.168.1.40"
       local_key: ""
+
+# Optional: EcoFlow Delta2 (+ Extra Battery) via go-ecoflow-exporter Prometheus /metrics
+ecoflow:
+  enabled: true
+  metrics_url: "http://127.0.0.1:2112/metrics"
+  name: "Delta2"
+  device_sn: ""                               # Optional if exporter monitors multiple devices
+  low_battery_percent: 20                     # Alert admins when discharging below this % (0 = disable)
+  notify_admins: true
