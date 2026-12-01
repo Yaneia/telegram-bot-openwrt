@@ -774,7 +774,14 @@ class AtsClient:
     def get_miniapp_snapshot(self, force: bool = False, include_ip: bool = False) -> Dict[str, Any]:
         """Компактное представление для `#state=...` и RPC (IP включается только для admin)."""
         try:
-            raw = self.poll_sync(force=force, max_age_sec=12.0)
+            if (
+                not force
+                and self._last_raw is not None
+                and (time.monotonic() - self._last_polled_mono) <= 60.0
+            ):
+                raw = self._last_raw
+            else:
+                raw = self.poll_sync(force=force, max_age_sec=12.0)
         except Exception as exc:
             return {"configured": True, "ok": False, "error": str(exc)}
 

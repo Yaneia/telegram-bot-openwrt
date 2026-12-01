@@ -91,6 +91,7 @@ async def build_serverless_snapshot(
     dtek: Optional[DtekClient] = None,
     ats: Optional[AtsClient] = None,
     rpc_creds: Optional[Dict[str, str]] = None,
+    scope: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Collect live status from OpenWrt routers and AdGuard Home locally on the router
@@ -126,6 +127,8 @@ async def build_serverless_snapshot(
 
     if rpc_creds:
         snapshot["rpc"] = rpc_creds
+    if scope:
+        snapshot["scope"] = scope
 
     # 1. Fetch Guest Wi-Fi & AdGuard status (for both 'user' and 'admin')
     routers_wifi: Dict[str, Any] = {}
@@ -182,23 +185,25 @@ async def build_serverless_snapshot(
     snapshot["adguard"] = adguard_data
     snapshot["ats"] = ats_data
 
-    # 1b. If UniFi is configured and user is not admin, fetch only guest WLANs for Home screen
-    if unifi is not None and not is_admin:
+    # 1b. If UniFi is configured and user is not admin OR only home-scoped snapshot is requested,
+    # fetch only WLANs (1 lightweight HTTP call) instead of full devices + clients scan
+    if unifi is not None and (not is_admin or scope == "home"):
         try:
             all_wlans = await run_blocking(unifi.get_wlans)
             owrt_ssids_low = {s.lower() for s in ssids}
-            guest_wlans = []
+            updated_wlans = []
             for w in all_wlans:
-                if w.get("is_guest") or w.get("name", "").lower() in owrt_ssids_low:
-                    wc = dict(w)
+                wc = dict(w)
+                if wc.get("is_guest") or wc.get("name", "").lower() in owrt_ssids_low:
                     wc["is_guest"] = True
-                    guest_wlans.append(wc)
-            snapshot["unifi"] = {"configured": True, "ok": True, "wlans": guest_wlans}
+                if is_admin or wc.get("is_guest"):
+                    updated_wlans.append(wc)
+            snapshot["unifi"] = {"configured": True, "ok": True, "wlans": updated_wlans}
         except Exception as e:
             snapshot["unifi"] = {"configured": True, "ok": False, "error": str(e), "wlans": []}
 
-    # 2. If Admin, also collect router metrics, WOL status, connected clients (merged with UniFi telemetry), UniFi APs/WLANs, and whitelist users
-    if is_admin:
+    # 2. If Admin (and full snapshot requested), collect router metrics, WOL status, connected clients (merged with UniFi telemetry), UniFi APs/WLANs, and whitelist users
+    if is_admin and scope != "home":
         routers_metrics: Dict[str, Any] = {}
         clients_by_mac: Dict[str, Dict[str, Any]] = {}
 

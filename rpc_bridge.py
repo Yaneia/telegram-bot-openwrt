@@ -10,8 +10,11 @@ import time
 from typing import Dict, Any, Callable, Awaitable, Optional
 
 import requests
+import urllib3
 
 from state_codec import encode_state_token
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 log = logging.getLogger("rpc_bridge")
 
@@ -114,6 +117,9 @@ class ServerlessRpcBridge:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._seen_req_ids = set()
+        self._pub_lock = threading.Lock()
+        self._pub_session = requests.Session()
+        self._pub_session.verify = False
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -127,17 +133,52 @@ class ServerlessRpcBridge:
 
     def stop(self) -> None:
         self._stop_event.set()
+        with self._pub_lock:
+            try:
+                self._pub_session.close()
+            except Exception:
+                pass
+
+    def _post_reply(self, res_url: str, data_bytes: bytes) -> None:
+        with self._pub_lock:
+            last_exc: Optional[Exception] = None
+            for attempt in range(2):
+                try:
+                    resp = self._pub_session.post(
+                        res_url,
+                        data=data_bytes,
+                        headers={"Title": "rpc", "Cache": "yes"},
+                        timeout=(4, 8),
+                        verify=False,
+                    )
+                    resp.raise_for_status()
+                    return
+                except requests.RequestException as exc:
+                    last_exc = exc
+                    try:
+                        self._pub_session.close()
+                    except Exception:
+                        pass
+                    self._pub_session = requests.Session()
+                    self._pub_session.verify = False
+                    if attempt == 0:
+                        time.sleep(0.25)
+            if last_exc is not None:
+                raise last_exc
 
     def _listen_loop(self) -> None:
         session = requests.Session()
         session.verify = False
-        stream_url = f"{self.relay_base}/{self.req_topic}/json"
+        first_connect = True
         while not self._stop_event.is_set():
+            since_param = "10s" if first_connect else "25s"
+            stream_url = f"{self.relay_base}/{self.req_topic}/json?since={since_param}"
             try:
-                with session.get(stream_url, stream=True, timeout=(10, 75)) as resp:
+                with session.get(stream_url, stream=True, timeout=(6, 50)) as resp:
                     if resp.status_code != 200:
-                        time.sleep(3)
+                        time.sleep(2)
                         continue
+                    first_connect = False
                     for raw_line in resp.iter_lines(decode_unicode=True):
                         if self._stop_event.is_set():
                             break
@@ -202,13 +243,9 @@ class ServerlessRpcBridge:
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(
                 None,
-                lambda: requests.post(
-                    res_url,
-                    data=encrypted_reply.encode("utf-8"),
-                    headers={"Title": "rpc", "Cache": "yes"},
-                    timeout=(5, 10),
-                    verify=False,
-                ),
+                self._post_reply,
+                res_url,
+                encrypted_reply.encode("utf-8"),
             )
             log.info("RPC reply sent for request %s (%s)", req_id, req_data.get("action"))
         except Exception as e:

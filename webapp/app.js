@@ -255,16 +255,30 @@
     return new TextDecoder("utf-8").decode(plainBytes);
   }
 
-  function applySnapshotToState(snap) {
+  let rpcSeqCounter = 0;
+  let latestMutationSeq = 0;
+
+  function applySnapshotToState(snap, opts = {}) {
     if (!snap) return;
-    if (snap.ts) state.snapshotTs = snap.ts;
-    if (snap.wifi !== undefined) state.wifi = snap.wifi;
-    if (snap.adguard !== undefined) state.adguard = snap.adguard;
-    if (snap.ats !== undefined) state.ats = snap.ats;
+    const skipHome = Boolean(opts.skipHomeFields);
+    if (!skipHome) {
+      if (snap.ts) state.snapshotTs = snap.ts;
+      if (snap.wifi !== undefined) state.wifi = snap.wifi;
+      if (snap.adguard !== undefined) state.adguard = snap.adguard;
+      if (snap.ats !== undefined) state.ats = snap.ats;
+    }
     if (snap.routers !== undefined) state.routers = snap.routers || [];
     if (snap.clients !== undefined) state.clients = snap.clients || [];
     if (snap.wol_hosts !== undefined) state.wolHosts = snap.wol_hosts || [];
-    if (snap.unifi !== undefined) state.unifi = snap.unifi;
+    if (snap.unifi !== undefined) {
+      if (state.unifi && state.unifi.devices && snap.unifi && snap.unifi.devices === undefined) {
+        state.unifi = Object.assign({}, state.unifi, {
+          wlans: snap.unifi.wlans || state.unifi.wlans,
+        });
+      } else {
+        state.unifi = snap.unifi;
+      }
+    }
     if (snap.dtek !== undefined) state.dtek = snap.dtek;
     if (snap.admin_users !== undefined) state.adminUsers = snap.admin_users || [];
 
@@ -287,7 +301,7 @@
     else if (state.activeTab === "admin") renderAdmin();
   }
 
-  function waitForRpcReply(relayBase, resTopic, timeoutMs = 14000) {
+  function waitForRpcReply(relayBase, resTopic, timeoutMs = 18000, abortRef = null) {
     return new Promise((resolve, reject) => {
       let settled = false;
       let es = null;
@@ -306,6 +320,10 @@
         if (err) reject(err);
         else resolve(msg);
       };
+
+      if (abortRef) {
+        abortRef.cancel = () => finish(new Error("Запрос отменён"));
+      }
 
       const mainTimer = setTimeout(() => {
         finish(new Error("Превышено время ожидания ответа от роутера"));
@@ -326,7 +344,7 @@
         } catch (_) {}
       }
 
-      // 2. Parallel HTTP poll fallback (in case mobile network buffers SSE)
+      // 2. Parallel HTTP poll fallback (starts at 2.5s so fast SSE replies trigger zero extra HTTP calls)
       const pollOnce = async () => {
         if (settled) return;
         try {
@@ -345,10 +363,10 @@
           }
         } catch (_) {}
       };
-      pollTimers.push(setTimeout(pollOnce, 1100));
-      pollTimers.push(setTimeout(pollOnce, 2600));
-      pollTimers.push(setTimeout(pollOnce, 5000));
-      pollTimers.push(setTimeout(pollOnce, 8500));
+      pollTimers.push(setTimeout(pollOnce, 2500));
+      pollTimers.push(setTimeout(pollOnce, 5500));
+      pollTimers.push(setTimeout(pollOnce, 9500));
+      pollTimers.push(setTimeout(pollOnce, 14000));
     });
   }
 
@@ -357,6 +375,11 @@
       return false;
     }
     const silent = Boolean(options.silent);
+    const mySeq = ++rpcSeqCounter;
+    if (!silent || (cmdPayload && cmdPayload.action !== "get_state")) {
+      latestMutationSeq = mySeq;
+    }
+
     const refreshBtn = $("refresh-btn");
     if (refreshBtn) refreshBtn.classList.add("spinning");
     if (!silent) {
@@ -364,6 +387,7 @@
       showToast("⏳ Выполняется...");
     }
 
+    const abortRef = {};
     try {
       const randBytes = new Uint8Array(6);
       crypto.getRandomValues(randBytes);
@@ -385,12 +409,35 @@
       );
 
       // Start listening before POST so fast replies are never missed
-      const replyPromise = waitForRpcReply(relayBase, resTopic, 14000);
+      const replyPromise = waitForRpcReply(relayBase, resTopic, 18000, abortRef);
+      replyPromise.catch(() => {});
 
-      await fetch(`${relayBase}/${state.rpc.topic}`, {
-        method: "POST",
-        body: encryptedReq,
-      });
+      const postUrl = `${relayBase}/${state.rpc.topic}`;
+      let postOk = false;
+      let postStatus = "network";
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const postResp = await fetch(postUrl, {
+            method: "POST",
+            body: encryptedReq,
+          });
+          if (postResp.ok) {
+            postOk = true;
+            break;
+          }
+          postStatus = `HTTP ${postResp.status}`;
+        } catch (_) {
+          postStatus = "network error";
+        }
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 900));
+        }
+      }
+
+      if (!postOk) {
+        if (abortRef.cancel) abortRef.cancel();
+        throw new Error(`Ошибка отправки команды (${postStatus})`);
+      }
 
       const encryptedReply = await replyPromise;
       const compressedToken = await decryptRpcPacket(
@@ -406,7 +453,9 @@
       }
 
       if (res.snapshot) {
-        applySnapshotToState(res.snapshot);
+        applySnapshotToState(res.snapshot, {
+          skipHomeFields: silent && mySeq < latestMutationSeq,
+        });
       }
       if (!silent) {
         haptic("success");

@@ -239,14 +239,12 @@ class OpenWrtClient:
         if not self.uci_commit("wireless"):
             raise OpenWrtError(f"Commit failed on {self.cfg.ip}")
 
-        # 3. Reload the network stack once to apply all changes simultaneously
-        # We append '|| true' because /sbin/wifi reload can return exit code 1 
-        # even when the configuration is applied successfully.
+        # 3. Trigger wireless reload in background with closed FDs so LuCI RPC returns immediately (~150ms)
         try:
-            self.sys_exec("/sbin/wifi reload || true")
+            self.sys_exec("(/sbin/wifi reload || /etc/init.d/network reload) </dev/null >/dev/null 2>&1 &")
         except OpenWrtError:
             # Fallback to restarting the network subsystem if the command itself fails to execute
-            self.sys_exec("/etc/init.d/network reload || true")
+            self.sys_exec("/etc/init.d/network reload </dev/null >/dev/null 2>&1 &")
 
         return True
 

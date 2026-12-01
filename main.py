@@ -247,6 +247,13 @@ async def handle_rpc_request(req_data: Dict[str, Any]) -> Dict[str, Any]:
     if action and action != "get_state":
         msg = await execute_miniapp_command(user_id, req_data)
 
+    home_actions = {"wifi_toggle", "adguard_toggle", "ats_check", "ats_power_on_mode"}
+    snap_scope = (
+        "home"
+        if action in home_actions or (action == "refresh_state" and req_data.get("tab") == "home")
+        else None
+    )
+
     fresh_snapshot = await build_serverless_snapshot(
         user_id=user_id,
         first_name=first_name,
@@ -261,6 +268,7 @@ async def handle_rpc_request(req_data: Dict[str, Any]) -> Dict[str, Any]:
         dtek=DTEK,
         ats=ATS,
         rpc_creds=RPC_CREDS,
+        scope=snap_scope,
     )
     return {
         "ok": True,
@@ -311,7 +319,22 @@ async def execute_miniapp_command(user_id: int, payload: Dict[str, Any]) -> str:
         errors = []
         toggled_parts = []
 
-        # 1a. Toggle on OpenWrt routers if target is "all", "openwrt", or a specific router name
+        async def _toggle_owrt(rname: str, client: OpenWrtClient):
+            try:
+                await run_blocking(client.toggle_guest_wifi, mode)
+                toggled_parts.append(f"OpenWrt ({rname})")
+            except Exception as e:
+                errors.append(f"OpenWrt {rname}: {e}")
+
+        async def _toggle_unifi():
+            try:
+                count = await run_blocking(UNIFI.toggle_guest_wlans, mode == "on")
+                if count > 0:
+                    toggled_parts.append("UniFi Guest")
+            except Exception as e:
+                errors.append(f"UniFi: {e}")
+
+        coros = []
         if target_router != "unifi":
             targets = (
                 {target_router: router_clients[target_router]}
@@ -319,20 +342,13 @@ async def execute_miniapp_command(user_id: int, payload: Dict[str, Any]) -> str:
                 else router_clients
             )
             for rname, client in targets.items():
-                try:
-                    await run_blocking(client.toggle_guest_wifi, mode)
-                    toggled_parts.append(f"OpenWrt ({rname})")
-                except Exception as e:
-                    errors.append(f"OpenWrt {rname}: {e}")
+                coros.append(_toggle_owrt(rname, client))
 
-        # 1b. Toggle Guest WLANs in UniFi if target is "all" or "unifi"
         if target_router in ("all", "unifi") and UNIFI is not None:
-            try:
-                count = await run_blocking(UNIFI.toggle_guest_wlans, mode == "on")
-                if count > 0:
-                    toggled_parts.append("UniFi Guest")
-            except Exception as e:
-                errors.append(f"UniFi: {e}")
+            coros.append(_toggle_unifi())
+
+        if coros:
+            await asyncio.gather(*coros)
 
         label = "ВКЛЮЧЕН ✅" if mode == "on" else "ВЫКЛЮЧЕН 🌙"
         scope = " + ".join(toggled_parts) if toggled_parts else target_router
