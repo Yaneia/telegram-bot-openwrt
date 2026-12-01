@@ -351,96 +351,168 @@ async def build_serverless_snapshot(
     return snapshot
 
 
+def _short_ts(val: Any) -> str:
+    """Compact ISO timestamps like '2026-12-01 18:20:45' -> '12-01 18:20' for tight URL budgets."""
+    s = str(val or "")
+    if len(s) >= 16 and s[:2] == "20" and s[4] == "-":
+        return s[5:16]
+    return s[:16]
+
+
 def encode_combined_snapshot_with_budget(
     snapshot: Dict[str, Any],
     max_len: int = 1950,
 ) -> str:
     """
-    Encode the complete combined snapshot (all 5 tabs: Home, Network, UniFi, DTEK, Admin + OpenWrt clients)
-    into a single state token, trimming only if needed to stay under max_len chars.
-    Always preserves full DTEK stats (users, clicks, slots, notifications, cache, recent_users).
+    Encode the complete combined snapshot (Home, Network & WOL, DTEK, Admin) into a single
+    URL state token under max_len chars while preserving DTEK users, cache, and action stats.
     """
     snap_copy = dict(snapshot)
+
+    # Step 0: Lossless cleanup of fields unused by the Mini App UI (never mutates snapshot)
     if isinstance(snap_copy.get("wifi"), dict) and snap_copy["wifi"].get("routers"):
         snap_copy["wifi"] = {
             **snap_copy["wifi"],
             "routers": [
-                {k: v for k, v in r.items() if k != "interfaces"}
+                {k: r[k] for k in ("name", "ok", "enabled", "error") if k in r and r[k] is not None}
                 for r in snap_copy["wifi"]["routers"]
             ],
         }
+    if isinstance(snap_copy.get("ats"), dict) and snap_copy["ats"].get("ok"):
+        a_copy = {k: v for k, v in snap_copy["ats"].items() if k != "ats_ip"}
+        if isinstance(a_copy.get("phases"), list):
+            a_copy["phases"] = [
+                {k: v for k, v in ph.items() if k != "ip"}
+                for ph in a_copy["phases"]
+            ]
+        snap_copy["ats"] = a_copy
+    if isinstance(snap_copy.get("ecoflow"), dict):
+        snap_copy["ecoflow"] = {k: v for k, v in snap_copy["ecoflow"].items() if k != "checked_ts"}
+    if isinstance(snap_copy.get("adguard"), dict) and snap_copy["adguard"].get("enabled"):
+        snap_copy["adguard"] = {
+            k: v for k, v in snap_copy["adguard"].items() if k != "disabled_duration_ms"
+        }
+    if isinstance(snap_copy.get("routers"), list):
+        clean_routers = []
+        for r in snap_copy["routers"]:
+            rc = {k: v for k, v in r.items() if k != "kernel"}
+            if isinstance(rc.get("memory"), dict):
+                rc["memory"] = {k: v for k, v in rc["memory"].items() if k != "available_bytes"}
+            clean_routers.append(rc)
+        snap_copy["routers"] = clean_routers
+
     clients = list(snap_copy.get("clients") or [])
     token = encode_state_token(snap_copy)
 
-    # Step 1: If over budget, strip PoE port details from UniFi devices first
+    # Step 1: Strip PoE port details from UniFi devices first
     if len(token) > max_len and isinstance(snap_copy.get("unifi"), dict):
         u_copy = dict(snap_copy["unifi"])
         if u_copy.get("devices"):
-            u_copy["devices"] = [
-                {**d, "poe_ports": []} for d in u_copy["devices"]
-            ]
+            u_copy["devices"] = [{**d, "poe_ports": []} for d in u_copy["devices"]]
             snap_copy["unifi"] = u_copy
             token = encode_state_token(snap_copy)
 
-    # Step 2: Compact DTEK payload (short user rows, fewer top actions) before touching anything else
+    # Step 2: Defer heavy unifi.devices to background RPC before cutting DTEK data
+    if len(token) > max_len and isinstance(snap_copy.get("unifi"), dict) and "devices" in snap_copy["unifi"]:
+        u_copy = dict(snap_copy["unifi"])
+        u_copy.pop("devices", None)
+        snap_copy["unifi"] = u_copy
+        token = encode_state_token(snap_copy)
+
+    # Step 3: Compact DTEK timestamps & cap top lists while preserving unique_users, last_24h, cache, and 10 users
     if len(token) > max_len and isinstance(snap_copy.get("dtek"), dict) and snap_copy["dtek"].get("configured"):
         d_copy = dict(snap_copy["dtek"])
-        d_copy["recent_users"] = [
-            {
-                "user_id": u.get("user_id"),
-                "username": u.get("username") or "",
-                "first_name": (u.get("first_name") or "")[:16],
-                "active": u.get("active"),
-                "slots": u.get("slots") or [],
-                "updated_at": str(u.get("updated_at") or "")[:16],
-                "clicks_total": u.get("clicks_total", 0),
-            }
-            for u in (d_copy.get("recent_users") or [])[:8]
-        ]
         if isinstance(d_copy.get("clicks"), dict):
             d_copy["clicks"] = {
                 **d_copy["clicks"],
                 "top_actions": [
-                    {"action": a.get("action"), "total": a.get("total", 0), "event_type": a.get("event_type", "")}
-                    for a in (d_copy["clicks"].get("top_actions") or [])[:5]
+                    {
+                        "action": a.get("action"),
+                        "event_type": a.get("event_type", ""),
+                        "total": a.get("total", 0),
+                        "last_24h": a.get("last_24h", 0),
+                        "unique_users": a.get("unique_users", 0),
+                    }
+                    for a in (d_copy["clicks"].get("top_actions") or [])[:6]
                 ],
             }
-        snap_copy["dtek"] = d_copy
-        token = encode_state_token(snap_copy)
-
-    # Step 3: Trim OpenWrt clients list gradually until token fits max_len
-    while len(token) > max_len and len(clients) > 8:
-        new_count = max(8, int(len(clients) * 0.8) - 1)
-        clients = clients[:new_count]
-        snap_copy["clients"] = clients
-        token = encode_state_token(snap_copy)
-
-    # Step 4: Safety fallback if still over budget (background RPC loads untruncated state on open)
-    if len(token) > max_len and isinstance(snap_copy.get("dtek"), dict) and snap_copy["dtek"].get("configured"):
-        d_copy = dict(snap_copy["dtek"])
-        d_copy["recent_users"] = (d_copy.get("recent_users") or [])[:3]
         if isinstance(d_copy.get("slots"), dict):
-            d_copy["slots"] = {**d_copy["slots"], "top_queues": (d_copy["slots"].get("top_queues") or [])[:4]}
+            d_copy["slots"] = {
+                **d_copy["slots"],
+                "top_queues": (d_copy["slots"].get("top_queues") or [])[:6],
+            }
+        if isinstance(d_copy.get("cache"), list):
+            d_copy["cache"] = [
+                {
+                    "region": c.get("region"),
+                    "emergency": bool(c.get("emergency")),
+                    "source": c.get("source") or "",
+                    "updated_at": _short_ts(c.get("updated_at")),
+                }
+                for c in d_copy["cache"]
+            ]
+        if isinstance(d_copy.get("recent_users"), list):
+            d_copy["recent_users"] = [
+                {
+                    "user_id": u.get("user_id"),
+                    "username": u.get("username") or "",
+                    "first_name": (u.get("first_name") or "")[:20],
+                    "active": bool(u.get("active", True)),
+                    "slots": u.get("slots") or [],
+                    "updated_at": _short_ts(u.get("updated_at")),
+                    "clicks_total": u.get("clicks_total", 0),
+                    "clicks_24h": u.get("clicks_24h", 0),
+                }
+                for u in d_copy["recent_users"][:10]
+            ]
         snap_copy["dtek"] = d_copy
         token = encode_state_token(snap_copy)
 
+    # Step 4: Keep only guest WLANs in initial URL token (full WLANs + devices load via RPC)
+    if len(token) > max_len and isinstance(snap_copy.get("unifi"), dict) and snap_copy["unifi"].get("wlans"):
+        snap_copy["unifi"] = {
+            **snap_copy["unifi"],
+            "wlans": [w for w in snap_copy["unifi"]["wlans"] if w.get("is_guest")],
+        }
+        token = encode_state_token(snap_copy)
+
+    # Step 5: Defer admin_users to background RPC so all 10 DTEK users stay in initial URL
+    if len(token) > max_len and "admin_users" in snap_copy:
+        snap_copy.pop("admin_users", None)
+        token = encode_state_token(snap_copy)
+
+    # Step 6: Trim DTEK recent_users gradually down to 5 if still over budget
+    if len(token) > max_len and isinstance(snap_copy.get("dtek"), dict) and isinstance(snap_copy["dtek"].get("recent_users"), list):
+        r_users = list(snap_copy["dtek"]["recent_users"])
+        while len(token) > max_len and len(r_users) > 5:
+            r_users.pop()
+            snap_copy["dtek"] = {**snap_copy["dtek"], "recent_users": r_users}
+            token = encode_state_token(snap_copy)
+
+    # Step 7: Extreme fallback if still over budget
     while len(token) > max_len and len(clients) > 2:
         clients = clients[: max(2, len(clients) // 2)]
         snap_copy["clients"] = clients
-        token = encode_state_token(snap_copy)
-
-    # Drop the DTEK cache first, then clients; the users list is the very last thing to go
-    if len(token) > max_len and isinstance(snap_copy.get("dtek"), dict) and snap_copy["dtek"].get("configured"):
-        snap_copy["dtek"] = {**snap_copy["dtek"], "cache": []}
         token = encode_state_token(snap_copy)
 
     if len(token) > max_len and clients:
         snap_copy["clients"] = []
         token = encode_state_token(snap_copy)
 
-    if len(token) > max_len and isinstance(snap_copy.get("dtek"), dict) and snap_copy["dtek"].get("configured"):
-        snap_copy["dtek"] = {**snap_copy["dtek"], "recent_users": []}
+    if len(token) > max_len and snap_copy.get("wol_hosts"):
+        snap_copy["wol_hosts"] = []
         token = encode_state_token(snap_copy)
+
+    if len(token) > max_len and isinstance(snap_copy.get("dtek"), dict) and snap_copy["dtek"].get("cache"):
+        snap_copy["dtek"] = {**snap_copy["dtek"], "cache": []}
+        token = encode_state_token(snap_copy)
+
+    if len(token) > max_len and isinstance(snap_copy.get("dtek"), dict) and isinstance(snap_copy["dtek"].get("recent_users"), list):
+        r_users = list(snap_copy["dtek"]["recent_users"])
+        while len(token) > max_len and r_users:
+            r_users.pop()
+            snap_copy["dtek"] = {**snap_copy["dtek"], "recent_users": r_users}
+            token = encode_state_token(snap_copy)
 
     _d = snap_copy.get("dtek")
     logging.getLogger("state_codec").info(

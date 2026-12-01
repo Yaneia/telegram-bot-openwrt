@@ -113,6 +113,18 @@
     return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   }
 
+  async function decompressGzipBytes(compressedBytes) {
+    if (typeof DecompressionStream !== "undefined") {
+      const ds = new DecompressionStream("gzip");
+      const writer = ds.writable.getWriter();
+      writer.write(compressedBytes);
+      writer.close();
+      const resp = new Response(ds.readable);
+      return await resp.text();
+    }
+    throw new Error("Ваш браузер не поддерживает распаковку gzip (DecompressionStream)");
+  }
+
   async function decodeStateToken(token) {
     if (!token) return null;
     if (token.startsWith("j.")) {
@@ -122,16 +134,8 @@
     }
     if (token.startsWith("z.")) {
       const compressed = base64UrlToUint8Array(token.slice(2));
-      if (typeof DecompressionStream !== "undefined") {
-        const ds = new DecompressionStream("gzip");
-        const writer = ds.writable.getWriter();
-        writer.write(compressed);
-        writer.close();
-        const resp = new Response(ds.readable);
-        const text = await resp.text();
-        return JSON.parse(text);
-      }
-      throw new Error("Ваш браузер не поддерживает распаковку gzip (DecompressionStream)");
+      const text = await decompressGzipBytes(compressed);
+      return JSON.parse(text);
     }
     return null;
   }
@@ -230,10 +234,10 @@
     return `e1.${nonceStr}.${macHex}.${uint8ArrayToBase64Url(cipherBytes)}`;
   }
 
-  async function decryptRpcPacket(packet, keyStr) {
+  async function decodeRpcReplyPacket(packet, keyStr) {
     const parts = String(packet || "").trim().split(".");
-    if (parts.length !== 4 || parts[0] !== "e1") return null;
-    const [, nonceStr, macHex, b64Cipher] = parts;
+    if (parts.length !== 4 || (parts[0] !== "e1" && parts[0] !== "e2")) return null;
+    const [ver, nonceStr, macHex, b64Cipher] = parts;
     const cipherBytes = base64UrlToUint8Array(b64Cipher);
     const enc = new TextEncoder();
     const prefixBytes = enc.encode(`${keyStr}:${nonceStr}:mac:`);
@@ -244,7 +248,15 @@
     const expectedMac = bytesToHex(macHash).slice(0, 24);
     if (macHex !== expectedMac) return null;
     const plainBytes = await xorKeystream(cipherBytes, keyStr, nonceStr);
-    return new TextDecoder("utf-8").decode(plainBytes);
+    if (ver === "e2") {
+      const isGzip = plainBytes.length >= 2 && plainBytes[0] === 0x1f && plainBytes[1] === 0x8b;
+      const jsonText = isGzip
+        ? await decompressGzipBytes(plainBytes)
+        : new TextDecoder("utf-8").decode(plainBytes);
+      return JSON.parse(jsonText);
+    }
+    const innerToken = new TextDecoder("utf-8").decode(plainBytes);
+    return await decodeStateToken(innerToken);
   }
 
   let rpcSeqCounter = 0;
@@ -326,8 +338,9 @@
           es.onmessage = (ev) => {
             try {
               const data = JSON.parse(ev.data);
-              if (data && data.message && String(data.message).startsWith("e1.")) {
-                finish(null, data.message);
+              const msg = data && data.message ? String(data.message) : "";
+              if (msg.startsWith("e1.") || msg.startsWith("e2.")) {
+                finish(null, msg);
               }
             } catch (_) {}
           };
@@ -345,8 +358,9 @@
           for (const line of lines) {
             try {
               const obj = JSON.parse(line);
-              if (obj && obj.message && String(obj.message).startsWith("e1.")) {
-                finish(null, obj.message);
+              const msg = obj && obj.message ? String(obj.message) : "";
+              if (msg.startsWith("e1.") || msg.startsWith("e2.")) {
+                finish(null, msg);
                 return;
               }
             } catch (_) {}
@@ -386,6 +400,7 @@
       const resTopic = `owrt_r_${reqId}`;
 
       const fullReq = Object.assign({}, cmdPayload, {
+        v: 2,
         req_id: reqId,
         ts: Math.floor(Date.now() / 1000),
         user_id: state.user ? state.user.user_id : 0,
@@ -430,16 +445,12 @@
       }
 
       const encryptedReply = await replyPromise;
-      const compressedToken = await decryptRpcPacket(
-        encryptedReply,
-        state.rpc.key
-      );
-      if (!compressedToken) {
+      const res = await decodeRpcReplyPacket(encryptedReply, state.rpc.key);
+      if (!res) {
         throw new Error("Не удалось расшифровать ответ от роутера");
       }
-      const res = await decodeStateToken(compressedToken);
-      if (!res || res.ok === false) {
-        throw new Error((res && res.error) || "Ошибка выполнения команды");
+      if (res.ok === false) {
+        throw new Error(res.error || "Ошибка выполнения команды");
       }
 
       if (res.snapshot) {
@@ -1397,139 +1408,143 @@
     }
 
     // 2. Render UniFi APs & Switches
-    const devs = u.devices || [];
-    if (!devs.length) {
-      devsEl.innerHTML = `<div class="item-meta">Точки доступа и свитчи не найдены</div>`;
+    if (u.devices === undefined) {
+      devsEl.innerHTML = `<div class="item-meta">⏳ Загрузка точек доступа и свитчей...</div>`;
     } else {
-      devsEl.innerHTML = devs
-        .map((d) => {
-          const nextLed = d.led_override === "off" ? "on" : "off";
-          const ledLabel = d.led_override === "off" ? "💡 Вкл LED" : "🌑 Выкл LED";
-          const poeHtml =
-            d.poe_ports && d.poe_ports.length > 0
-              ? `
-              <div class="divider" style="margin:8px 0;"></div>
-              <div class="sub-label">PoE-порты</div>
-              <div class="stack-list">
-                ${d.poe_ports
-                  .map(
-                    (p) => `
-                  <div class="client-row">
-                    <div>
-                      <div style="font-weight:600;font-size:13px;">
-                        🔌 #${p.port_idx} ${escapeHtml(p.name)}
+      const devs = u.devices || [];
+      if (!devs.length) {
+        devsEl.innerHTML = `<div class="item-meta">Точки доступа и свитчи не найдены</div>`;
+      } else {
+        devsEl.innerHTML = devs
+          .map((d) => {
+            const nextLed = d.led_override === "off" ? "on" : "off";
+            const ledLabel = d.led_override === "off" ? "💡 Вкл LED" : "🌑 Выкл LED";
+            const poeHtml =
+              d.poe_ports && d.poe_ports.length > 0
+                ? `
+                <div class="divider" style="margin:8px 0;"></div>
+                <div class="sub-label">PoE-порты</div>
+                <div class="stack-list">
+                  ${d.poe_ports
+                    .map(
+                      (p) => `
+                    <div class="client-row">
+                      <div>
+                        <div style="font-weight:600;font-size:13px;">
+                          🔌 #${p.port_idx} ${escapeHtml(p.name)}
+                        </div>
+                        <div class="item-meta">
+                          ${p.up ? "🟢 Активен" : "⚪ Не подключен"} • Потребление: <strong>${p.poe_power_w} W</strong>
+                        </div>
                       </div>
-                      <div class="item-meta">
-                        ${p.up ? "🟢 Активен" : "⚪ Не подключен"} • Потребление: <strong>${p.poe_power_w} W</strong>
-                      </div>
+                      <button class="btn btn-sm btn-warning-soft"
+                        data-poe-mac="${escapeHtml(d.mac)}"
+                        data-poe-port="${p.port_idx}"
+                        data-poe-name="${escapeHtml(p.name)}">
+                        ⚡ PoE Reset
+                      </button>
                     </div>
-                    <button class="btn btn-sm btn-warning-soft"
-                      data-poe-mac="${escapeHtml(d.mac)}"
-                      data-poe-port="${p.port_idx}"
-                      data-poe-name="${escapeHtml(p.name)}">
-                      ⚡ PoE Reset
+                  `
+                    )
+                    .join("")}
+                </div>
+              `
+                : "";
+
+            return `
+              <div class="list-item">
+                <div class="list-item-row">
+                  <div>
+                    <div class="item-title">
+                      🛸 ${escapeHtml(d.name)}
+                      <span class="status-badge ${d.online ? "status-on" : "status-err"}">
+                        ${d.online ? "Онлайн" : "Офлайн"}
+                      </span>
+                    </div>
+                    <div class="item-meta">
+                      ${escapeHtml(d.model)} • v${escapeHtml(d.version)} • ${escapeHtml(d.ip)}
+                    </div>
+                  </div>
+                  <div style="display:flex;gap:6px;">
+                    ${
+                      d.id
+                        ? `<button class="btn btn-sm btn-secondary"
+                            data-u-led-id="${escapeHtml(d.id)}"
+                            data-u-led-mode="${nextLed}"
+                            data-u-led-name="${escapeHtml(d.name)}">${ledLabel}</button>`
+                        : ""
+                    }
+                    <button class="btn btn-sm btn-danger-soft"
+                      data-u-restart-mac="${escapeHtml(d.mac)}"
+                      data-u-restart-name="${escapeHtml(d.name)}">
+                      🔄 Ребут
                     </button>
                   </div>
-                `
-                  )
-                  .join("")}
-              </div>
-            `
-              : "";
+                </div>
 
-          return `
-            <div class="list-item">
-              <div class="list-item-row">
-                <div>
-                  <div class="item-title">
-                    🛸 ${escapeHtml(d.name)}
-                    <span class="status-badge ${d.online ? "status-on" : "status-err"}">
-                      ${d.online ? "Онлайн" : "Офлайн"}
-                    </span>
+                <div class="metrics-grid">
+                  <div class="metric-chip">
+                    <span class="metric-chip-label">Uptime</span>
+                    <span class="metric-chip-val">${formatUptime(d.uptime_seconds)}</span>
                   </div>
-                  <div class="item-meta">
-                    ${escapeHtml(d.model)} • v${escapeHtml(d.version)} • ${escapeHtml(d.ip)}
+                  <div class="metric-chip">
+                    <span class="metric-chip-label">CPU / RAM</span>
+                    <span class="metric-chip-val">${d.cpu_percent || 0}% / ${d.mem_percent || 0}%</span>
+                  </div>
+                  <div class="metric-chip">
+                    <span class="metric-chip-label">Клиенты</span>
+                    <span class="metric-chip-val">${d.num_sta || 0}</span>
                   </div>
                 </div>
-                <div style="display:flex;gap:6px;">
-                  ${
-                    d.id
-                      ? `<button class="btn btn-sm btn-secondary"
-                          data-u-led-id="${escapeHtml(d.id)}"
-                          data-u-led-mode="${nextLed}"
-                          data-u-led-name="${escapeHtml(d.name)}">${ledLabel}</button>`
-                      : ""
-                  }
-                  <button class="btn btn-sm btn-danger-soft"
-                    data-u-restart-mac="${escapeHtml(d.mac)}"
-                    data-u-restart-name="${escapeHtml(d.name)}">
-                    🔄 Ребут
-                  </button>
-                </div>
+                ${poeHtml}
               </div>
+            `;
+          })
+          .join("");
 
-              <div class="metrics-grid">
-                <div class="metric-chip">
-                  <span class="metric-chip-label">Uptime</span>
-                  <span class="metric-chip-val">${formatUptime(d.uptime_seconds)}</span>
-                </div>
-                <div class="metric-chip">
-                  <span class="metric-chip-label">CPU / RAM</span>
-                  <span class="metric-chip-val">${d.cpu_percent || 0}% / ${d.mem_percent || 0}%</span>
-                </div>
-                <div class="metric-chip">
-                  <span class="metric-chip-label">Клиенты</span>
-                  <span class="metric-chip-val">${d.num_sta || 0}</span>
-                </div>
-              </div>
-              ${poeHtml}
-            </div>
-          `;
-        })
-        .join("");
+        devsEl.querySelectorAll("[data-u-led-id]").forEach((btn) => {
+          btn.onclick = () =>
+            sendServerlessCommand({
+              action: "unifi_device_led",
+              device_id: btn.dataset.uLedId,
+              mode: btn.dataset.uLedMode,
+              name: btn.dataset.uLedName,
+            });
+        });
 
-      devsEl.querySelectorAll("[data-u-led-id]").forEach((btn) => {
-        btn.onclick = () =>
-          sendServerlessCommand({
-            action: "unifi_device_led",
-            device_id: btn.dataset.uLedId,
-            mode: btn.dataset.uLedMode,
-            name: btn.dataset.uLedName,
-          });
-      });
+        devsEl.querySelectorAll("[data-u-restart-mac]").forEach((btn) => {
+          btn.onclick = async () => {
+            const dname = btn.dataset.uRestartName;
+            const ok = await askConfirm(
+              `Перезагрузить ${dname}?`,
+              `Точка доступа / устройство UniFi «${dname}» будет перезагружено.`
+            );
+            if (!ok) return;
+            sendServerlessCommand({
+              action: "unifi_device_restart",
+              mac: btn.dataset.uRestartMac,
+              name: dname,
+            });
+          };
+        });
 
-      devsEl.querySelectorAll("[data-u-restart-mac]").forEach((btn) => {
-        btn.onclick = async () => {
-          const dname = btn.dataset.uRestartName;
-          const ok = await askConfirm(
-            `Перезагрузить ${dname}?`,
-            `Точка доступа / устройство UniFi «${dname}» будет перезагружено.`
-          );
-          if (!ok) return;
-          sendServerlessCommand({
-            action: "unifi_device_restart",
-            mac: btn.dataset.uRestartMac,
-            name: dname,
-          });
-        };
-      });
-
-      devsEl.querySelectorAll("[data-poe-mac]").forEach((btn) => {
-        btn.onclick = async () => {
-          const pname = btn.dataset.poeName;
-          const ok = await askConfirm(
-            `Сбросить питание PoE (${pname})?`,
-            `Питание на порту #${btn.dataset.poePort} (${pname}) будет кратковременно отключено и включено заново.`
-          );
-          if (!ok) return;
-          sendServerlessCommand({
-            action: "unifi_poe_cycle",
-            mac: btn.dataset.poeMac,
-            port_idx: Number(btn.dataset.poePort),
-            name: pname,
-          });
-        };
-      });
+        devsEl.querySelectorAll("[data-poe-mac]").forEach((btn) => {
+          btn.onclick = async () => {
+            const pname = btn.dataset.poeName;
+            const ok = await askConfirm(
+              `Сбросить питание PoE (${pname})?`,
+              `Питание на порту #${btn.dataset.poePort} (${pname}) будет кратковременно отключено и включено заново.`
+            );
+            if (!ok) return;
+            sendServerlessCommand({
+              action: "unifi_poe_cycle",
+              mac: btn.dataset.poeMac,
+              port_idx: Number(btn.dataset.poePort),
+              name: pname,
+            });
+          };
+        });
+      }
     }
   }
 
@@ -1740,8 +1755,14 @@
         fullName + (state.user.username ? ` (@${state.user.username})` : "");
     }
 
-    $("users-count-badge").textContent = `${state.adminUsers.length}`;
     const listEl = $("admin-users-list");
+    if (state.adminUsers === null) {
+      $("users-count-badge").textContent = "…";
+      listEl.innerHTML = `<div class="item-meta">⏳ Загрузка белого списка...</div>`;
+      return;
+    }
+
+    $("users-count-badge").textContent = `${state.adminUsers.length}`;
     if (!state.adminUsers.length) {
       listEl.innerHTML = `<div class="item-meta">Белый список пуст</div>`;
       return;
@@ -1999,7 +2020,7 @@
         state.wolHosts = snapshot.wol_hosts || [];
         state.unifi = snapshot.unifi || null;
         state.dtek = snapshot.dtek || null;
-        state.adminUsers = snapshot.admin_users || [];
+        state.adminUsers = snapshot.admin_users !== undefined ? snapshot.admin_users : null;
         applyUserRoleAndBoot(initialTab);
 
         // Automatically sync full live state (and untruncated client lists) in background via RPC

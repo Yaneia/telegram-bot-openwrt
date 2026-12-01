@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import gzip
 import hashlib
 import hmac
 import json
@@ -19,6 +20,7 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 log = logging.getLogger("rpc_bridge")
 
 DEFAULT_RELAY_BASE = "https://ntfy.sh"
+MAX_RPC_REPLY_BYTES = 3900
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -93,6 +95,125 @@ def decrypt_rpc_packet(packet: str, key_str: str) -> Optional[str]:
         return plain_bytes.decode("utf-8")
     except Exception:
         return None
+
+
+def encrypt_rpc_gzip_bytes(raw_json_bytes: bytes, key_str: str) -> str:
+    """
+    Compress JSON bytes with gzip once, encrypt directly, and format as
+    'e2.<nonce>.<mac>.<b64url>' (avoids double base64url overhead vs 'e1.').
+    """
+    nonce_str = os.urandom(8).hex()
+    gz_bytes = gzip.compress(raw_json_bytes, compresslevel=9)
+    plain_bytes = gz_bytes if len(gz_bytes) < len(raw_json_bytes) else raw_json_bytes
+    cipher_bytes = _xor_keystream(plain_bytes, key_str, nonce_str)
+    mac_prefix = f"{key_str}:{nonce_str}:mac:".encode("ascii")
+    mac_hex = hashlib.sha256(mac_prefix + cipher_bytes).hexdigest()[:24]
+    return f"e2.{nonce_str}.{mac_hex}.{_b64url_encode(cipher_bytes)}"
+
+
+def decrypt_rpc_gzip_bytes(packet: str, key_str: str) -> Optional[bytes]:
+    """Verify MAC and decrypt an 'e2.<nonce>.<mac>.<b64url>' packet back to raw JSON bytes."""
+    try:
+        parts = packet.strip().split(".")
+        if len(parts) != 4 or parts[0] != "e2":
+            return None
+        _, nonce_str, mac_hex, b64_cipher = parts
+        cipher_bytes = _b64url_decode(b64_cipher)
+        mac_prefix = f"{key_str}:{nonce_str}:mac:".encode("ascii")
+        expected_mac = hashlib.sha256(mac_prefix + cipher_bytes).hexdigest()[:24]
+        if not hmac.compare_digest(mac_hex, expected_mac):
+            return None
+        plain_bytes = _xor_keystream(cipher_bytes, key_str, nonce_str)
+        if plain_bytes[:2] == b"\x1f\x8b":
+            return gzip.decompress(plain_bytes)
+        return plain_bytes
+    except Exception:
+        return None
+
+
+def build_bounded_rpc_reply(
+    response_dict: Dict[str, Any],
+    key_str: str,
+    use_v2: bool = True,
+    max_bytes: int = MAX_RPC_REPLY_BYTES,
+) -> str:
+    """
+    Encrypt response_dict for ntfy.sh while keeping final UTF-8 packet length <= max_bytes
+    (strictly below ntfy's 4096-byte attachment threshold).
+    """
+    def _encode_reply(resp_obj: Dict[str, Any]) -> str:
+        if use_v2:
+            raw_bytes = json.dumps(resp_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return encrypt_rpc_gzip_bytes(raw_bytes, key_str)
+        return encrypt_rpc_packet(encode_state_token(resp_obj), key_str)
+
+    resp_copy = dict(response_dict)
+    pkt = _encode_reply(resp_copy)
+    if len(pkt.encode("utf-8")) <= max_bytes:
+        return pkt
+
+    snap = resp_copy.get("snapshot")
+    if not isinstance(snap, dict):
+        return pkt
+
+    snap = dict(snap)
+    resp_copy["snapshot"] = snap
+
+    # 1. Strip unused wifi interfaces and PoE port details
+    if isinstance(snap.get("wifi"), dict) and snap["wifi"].get("routers"):
+        snap["wifi"] = {
+            **snap["wifi"],
+            "routers": [{k: v for k, v in r.items() if k != "interfaces"} for r in snap["wifi"]["routers"]],
+        }
+    if isinstance(snap.get("unifi"), dict) and snap["unifi"].get("devices"):
+        snap["unifi"] = {
+            **snap["unifi"],
+            "devices": [{**d, "poe_ports": []} for d in snap["unifi"]["devices"]],
+        }
+    pkt = _encode_reply(resp_copy)
+    if len(pkt.encode("utf-8")) <= max_bytes:
+        return pkt
+
+    # 2. Cap DTEK top lists safely while keeping all fields
+    if isinstance(snap.get("dtek"), dict) and snap["dtek"].get("configured"):
+        d_copy = dict(snap["dtek"])
+        if isinstance(d_copy.get("clicks"), dict) and d_copy["clicks"].get("top_actions"):
+            d_copy["clicks"] = {**d_copy["clicks"], "top_actions": d_copy["clicks"]["top_actions"][:8]}
+        if isinstance(d_copy.get("recent_users"), list) and len(d_copy["recent_users"]) > 12:
+            d_copy["recent_users"] = d_copy["recent_users"][:12]
+        snap["dtek"] = d_copy
+        pkt = _encode_reply(resp_copy)
+        if len(pkt.encode("utf-8")) <= max_bytes:
+            return pkt
+
+    # 3. Trim legacy clients list if present
+    if isinstance(snap.get("clients"), list) and snap["clients"]:
+        snap["clients"] = snap["clients"][:30]
+        pkt = _encode_reply(resp_copy)
+        if len(pkt.encode("utf-8")) <= max_bytes:
+            return pkt
+        snap["clients"] = []
+        pkt = _encode_reply(resp_copy)
+        if len(pkt.encode("utf-8")) <= max_bytes:
+            return pkt
+
+    # 4. Trim unifi devices one by one if still over limit
+    if isinstance(snap.get("unifi"), dict) and isinstance(snap["unifi"].get("devices"), list):
+        devs = list(snap["unifi"]["devices"])
+        while len(pkt.encode("utf-8")) > max_bytes and devs:
+            devs.pop()
+            snap["unifi"] = {**snap["unifi"], "devices": devs}
+            pkt = _encode_reply(resp_copy)
+
+    # 5. Trim DTEK recent_users one by one down to 4 if still over limit
+    if isinstance(snap.get("dtek"), dict) and isinstance(snap["dtek"].get("recent_users"), list):
+        r_users = list(snap["dtek"]["recent_users"])
+        while len(pkt.encode("utf-8")) > max_bytes and len(r_users) > 4:
+            r_users.pop()
+            snap["dtek"] = {**snap["dtek"], "recent_users": r_users}
+            pkt = _encode_reply(resp_copy)
+
+    return pkt
 
 
 class ServerlessRpcBridge:
@@ -228,16 +349,11 @@ class ServerlessRpcBridge:
             response_dict = {"ok": False, "error": str(e)}
 
         try:
-            # Compress response dict into a 'z.<b64url>' token (cap around 3200 chars so it stays < 4KB on relay)
-            compressed_token = encode_state_token(response_dict)
-            if len(compressed_token) > 3400 and "snapshot" in response_dict:
-                snap = response_dict["snapshot"]
-                if isinstance(snap, dict):
-                    if "clients" in snap and isinstance(snap["clients"], list):
-                        snap["clients"] = snap["clients"][:45]
-                    compressed_token = encode_state_token(response_dict)
-
-            encrypted_reply = encrypt_rpc_packet(compressed_token, self.rpc_key)
+            use_v2 = int(req_data.get("v") or 1) >= 2
+            encrypted_reply = build_bounded_rpc_reply(
+                response_dict, self.rpc_key, use_v2=use_v2
+            )
+            reply_bytes = encrypted_reply.encode("utf-8")
             res_topic = f"owrt_r_{req_id}"
             res_url = f"{self.relay_base}/{res_topic}"
             loop = asyncio.get_running_loop()
@@ -245,8 +361,13 @@ class ServerlessRpcBridge:
                 None,
                 self._post_reply,
                 res_url,
-                encrypted_reply.encode("utf-8"),
+                reply_bytes,
             )
-            log.info("RPC reply sent for request %s (%s)", req_id, req_data.get("action"))
+            log.info(
+                "RPC reply sent for request %s (%s, %d bytes)",
+                req_id,
+                req_data.get("action"),
+                len(reply_bytes),
+            )
         except Exception as e:
             log.warning("Failed to publish RPC reply for %s: %s", req_id, e)
