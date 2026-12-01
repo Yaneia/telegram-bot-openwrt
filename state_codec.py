@@ -4,6 +4,7 @@ import gzip
 import hashlib
 import hmac
 import json
+import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Any, Optional
@@ -381,13 +382,31 @@ def encode_combined_snapshot_with_budget(
             snap_copy["unifi"] = u_copy
             token = encode_state_token(snap_copy)
 
-    # Step 2: Cap DTEK recent_users at 8 while keeping all clicks, slots, notifications, cache, and top_actions intact
+    # Step 2: Compact DTEK payload (short user rows, fewer top actions) before touching anything else
     if len(token) > max_len and isinstance(snap_copy.get("dtek"), dict) and snap_copy["dtek"].get("configured"):
         d_copy = dict(snap_copy["dtek"])
-        if len(d_copy.get("recent_users") or []) > 8:
-            d_copy["recent_users"] = d_copy["recent_users"][:8]
-            snap_copy["dtek"] = d_copy
-            token = encode_state_token(snap_copy)
+        d_copy["recent_users"] = [
+            {
+                "user_id": u.get("user_id"),
+                "username": u.get("username") or "",
+                "first_name": (u.get("first_name") or "")[:16],
+                "active": u.get("active"),
+                "slots": u.get("slots") or [],
+                "updated_at": str(u.get("updated_at") or "")[:16],
+                "clicks_total": u.get("clicks_total", 0),
+            }
+            for u in (d_copy.get("recent_users") or [])[:8]
+        ]
+        if isinstance(d_copy.get("clicks"), dict):
+            d_copy["clicks"] = {
+                **d_copy["clicks"],
+                "top_actions": [
+                    {"action": a.get("action"), "total": a.get("total", 0), "event_type": a.get("event_type", "")}
+                    for a in (d_copy["clicks"].get("top_actions") or [])[:5]
+                ],
+            }
+        snap_copy["dtek"] = d_copy
+        token = encode_state_token(snap_copy)
 
     # Step 3: Trim OpenWrt clients list gradually until token fits max_len
     while len(token) > max_len and len(clients) > 8:
@@ -423,6 +442,11 @@ def encode_combined_snapshot_with_budget(
         snap_copy["dtek"] = {**snap_copy["dtek"], "recent_users": []}
         token = encode_state_token(snap_copy)
 
+    _d = snap_copy.get("dtek")
+    logging.getLogger("state_codec").info(
+        "combined state token: %d chars (budget %d), dtek recent_users kept: %d",
+        len(token), max_len, len((_d or {}).get("recent_users") or []) if isinstance(_d, dict) else 0,
+    )
     return token
 
 
