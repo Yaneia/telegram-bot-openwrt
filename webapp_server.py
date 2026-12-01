@@ -10,6 +10,7 @@ from urllib.parse import urlparse, parse_qs
 from wakeonlan import send_magic_packet
 
 from adguard_client import AdGuardClient, AdGuardError
+from ats_client import AtsClient, AtsError
 from auth import AccessManager, AuthUser, verify_telegram_init_data
 from openwrt_client import OpenWrtClient, OpenWrtError
 
@@ -37,6 +38,7 @@ class WebAppServer:
         port: int = 8080,
         dev_mode: bool = False,
         dev_user_id: Optional[int] = None,
+        ats_client: Optional[AtsClient] = None,
     ):
         self.bot_token = bot_token
         self.access = access_manager
@@ -49,6 +51,7 @@ class WebAppServer:
         self.port = port
         self.dev_mode = dev_mode
         self.dev_user_id = dev_user_id
+        self.ats = ats_client
         self._server: Optional[asyncio.AbstractServer] = None
 
     async def run_blocking(self, func, *args, **kwargs):
@@ -323,11 +326,12 @@ class WebAppServer:
                 },
             )
 
-        # 2. Home App endpoints (Guest Wi-Fi + AdGuard) - accessible to 'user' and 'admin'
+        # 2. Home App endpoints (Guest Wi-Fi + AdGuard + ATS Power) - accessible to 'user' and 'admin'
         if method == "GET" and path == "/api/home":
-            wifi_data, adguard_data = await asyncio.gather(
+            wifi_data, adguard_data, ats_data = await asyncio.gather(
                 self._fetch_all_wifi_status(),
                 self._fetch_adguard_status(),
+                self._fetch_ats_status(force=False, include_ip=user.is_admin),
             )
             return self._json_response(
                 200,
@@ -335,8 +339,15 @@ class WebAppServer:
                     "ok": True,
                     "wifi": wifi_data,
                     "adguard": adguard_data,
+                    "ats": ats_data,
                 },
             )
+
+        if method == "POST" and path == "/api/ats/check":
+            if self.ats is None or not self.ats.cfg.enabled:
+                return self._json_response(400, {"ok": False, "error": "АВР не настроен"})
+            ats_data = await self._fetch_ats_status(force=user.is_admin, include_ip=user.is_admin)
+            return self._json_response(200, {"ok": ats_data.get("ok", False), "ats": ats_data})
 
         if method == "POST" and path == "/api/wifi/toggle":
             action = str(body.get("action") or "").lower()
@@ -533,6 +544,11 @@ class WebAppServer:
                 "enabled": False,
                 "error": str(e),
             }
+
+    async def _fetch_ats_status(self, force: bool = False, include_ip: bool = False) -> Dict[str, Any]:
+        if self.ats is None or not self.ats.cfg.enabled:
+            return {"configured": False}
+        return await self.run_blocking(self.ats.get_miniapp_snapshot, force, include_ip)
 
     async def _fetch_network_overview(self) -> Dict[str, Any]:
         routers_metrics: Dict[str, Any] = {}

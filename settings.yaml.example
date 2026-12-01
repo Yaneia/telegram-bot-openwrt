@@ -51,3 +51,24 @@ wake_on_lan_hosts:
   home_pc:
     mac: "00:11:22:33:44:55"
     ip: "192.168.1.255"
+
+# Optional: TOMZN WiFi ATS 4P + 3-Phase Smart Breakers (Tuya Local v3.5)
+# (If omitted here, values can also be loaded from .env in the project root)
+ats:
+  enabled: true
+  ip: "192.168.1.2"
+  local_key: ""                               # 16-char Tuya local key
+  version: 3.5
+  enforce_source_a: true                      # Rule 1: when ATS is online, keep DP 1 = True (Source A)
+  poll_interval_sec: 15                       # Background check interval on OpenWrt router
+  notify_admins: true                         # Push Telegram alert on Source A <-> Source B transitions
+  witnesses:                                  # Rule 2: if ATS is offline & >=1 witness online -> Source B
+    - label: "a"
+      ip: "192.168.1.20"
+      local_key: ""
+    - label: "b"
+      ip: "192.168.1.30"
+      local_key: ""
+    - label: "c"
+      ip: "192.168.1.40"
+      local_key: ""

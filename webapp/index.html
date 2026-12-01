@@ -52,8 +52,41 @@
       </div>
     </main>
 
-    <!-- MINI APP 1: HOME CONTROL (Wi-Fi & AdGuard) -->
+    <!-- MINI APP 1: HOME CONTROL (ATS Power, Wi-Fi & AdGuard) -->
     <main id="screen-home" class="screen" hidden>
+      <!-- ATS Power & 3-Phase Card -->
+      <section class="card" id="ats-power-card" hidden>
+        <div class="card-header">
+          <div class="card-title-group">
+            <span class="section-icon ats-icon">🔌</span>
+            <div>
+              <h2 class="card-title">Питание дома (АВР)</h2>
+              <p class="card-subtitle" id="ats-summary-subtitle">Проверка вводов...</p>
+            </div>
+          </div>
+          <span class="status-badge" id="ats-status-badge">—</span>
+        </div>
+
+        <div id="ats-totals-grid" class="stats-grid" hidden>
+          <div class="stat-box">
+            <span class="stat-value" id="ats-total-power">— Вт</span>
+            <span class="stat-label">Суммарная нагрузка</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-value" id="ats-phases-count">0 / 0</span>
+            <span class="stat-label">Фазы после АВР</span>
+          </div>
+        </div>
+
+        <div id="ats-phases-grid" class="metrics-grid ats-phases-grid" hidden></div>
+
+        <div class="ats-actions-row">
+          <button class="btn btn-secondary btn-block btn-sm" id="btn-ats-check">
+            🔄 Проверить АВР и фазы сейчас
+          </button>
+        </div>
+      </section>
+
       <!-- Guest Wi-Fi Card -->
       <section class="card">
         <div class="card-header">

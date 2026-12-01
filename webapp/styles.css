@@ -462,6 +462,21 @@ html, body {
   margin-top: 4px;
 }
 
+.ats-phases-grid {
+  margin-bottom: 12px;
+}
+
+.ats-phase-sub {
+  font-size: 11px;
+  color: var(--muted-color);
+  display: block;
+  margin-top: 2px;
+}
+
+.ats-actions-row {
+  margin-top: 4px;
+}
+
 .metric-chip {
   background: rgba(148, 163, 184, 0.08);
   border-radius: var(--radius-sm);

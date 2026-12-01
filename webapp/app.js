@@ -14,6 +14,7 @@
     activeTab: "home",
     wifi: null,
     adguard: null,
+    ats: null,
     adguardTimerInterval: null,
     adguardRemainingSec: 0,
     routers: [],
@@ -259,6 +260,7 @@
     if (snap.ts) state.snapshotTs = snap.ts;
     if (snap.wifi !== undefined) state.wifi = snap.wifi;
     if (snap.adguard !== undefined) state.adguard = snap.adguard;
+    if (snap.ats !== undefined) state.ats = snap.ats;
     if (snap.routers !== undefined) state.routers = snap.routers || [];
     if (snap.clients !== undefined) state.clients = snap.clients || [];
     if (snap.wol_hosts !== undefined) state.wolHosts = snap.wol_hosts || [];
@@ -601,6 +603,7 @@
         const res = await apiCall("/api/home");
         state.wifi = res.wifi;
         state.adguard = res.adguard;
+        if (res.ats !== undefined) state.ats = res.ats;
         renderHome();
       } else if (state.activeTab === "network") {
         const res = await apiCall("/api/network");
@@ -624,8 +627,121 @@
 
   // ---------------- Render: HOME APP ----------------
   function renderHome() {
+    renderAtsSection(state.ats);
     renderWifiSection(state.wifi);
     renderAdguardSection(state.adguard);
+  }
+
+  function renderAtsSection(ats) {
+    const card = $("ats-power-card");
+    if (!card) return;
+    if (!ats || !ats.configured) {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+
+    const badge = $("ats-status-badge");
+    const sub = $("ats-summary-subtitle");
+    const totalsGrid = $("ats-totals-grid");
+    const phasesGrid = $("ats-phases-grid");
+
+    if (!ats.ok) {
+      badge.className = "status-badge status-err";
+      badge.textContent = "Ошибка";
+      sub.textContent = ats.error || "Не удалось опросить АВР";
+      totalsGrid.hidden = true;
+      phasesGrid.hidden = true;
+      return;
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const durSec = ats.since_ts ? Math.max(0, nowSec - Number(ats.since_ts)) : 0;
+    const durStr = durSec >= 60 ? ` • ${formatUptime(durSec)}` : "";
+
+    if (ats.source === "A") {
+      badge.className = "status-badge status-on";
+      badge.textContent = "🟢 Source A (Сеть)";
+      sub.textContent = `Основной ввод активен${durStr}`;
+    } else if (ats.source === "B") {
+      badge.className = "status-badge status-warn";
+      badge.textContent = "🟡 Source B (Резерв)";
+      sub.textContent =
+        ats.state_code === "SOURCE_B_FORCED"
+          ? `Принудительный резерв (сеть есть)${durStr}`
+          : `АВР офлайн, фазы ниже онлайн -> резерв${durStr}`;
+    } else {
+      badge.className = "status-badge status-err";
+      badge.textContent = "🔴 Офлайн";
+      sub.textContent = `АВР и фазы ниже недоступны${durStr}`;
+    }
+
+    const phases = Array.isArray(ats.phases) ? ats.phases : [];
+    const onlineCount = phases.filter((p) => p.online).length;
+
+    if (phases.length > 0 || ats.total_w !== null) {
+      totalsGrid.hidden = false;
+      $("ats-total-power").textContent =
+        ats.total_w !== null && ats.total_w !== undefined ? `${ats.total_w} Вт` : "—";
+      $("ats-phases-count").textContent = `${onlineCount} / ${phases.length}`;
+    } else {
+      totalsGrid.hidden = true;
+    }
+
+    if (phases.length > 0) {
+      phasesGrid.hidden = false;
+      phasesGrid.innerHTML = phases
+        .map((ph) => {
+          const name = `Фаза ${escapeHtml(String(ph.label || "").toUpperCase())}`;
+          if (!ph.online) {
+            return `
+              <div class="metric-chip">
+                <span class="metric-chip-label"><span class="dot dot-offline"></span> ${name}</span>
+                <span class="metric-chip-val">Офлайн</span>
+                <span class="ats-phase-sub">—</span>
+              </div>
+            `;
+          }
+          const vStr = ph.v !== null && ph.v !== undefined ? `${ph.v} В` : "Онлайн";
+          const subParts = [];
+          if (ph.w !== null && ph.w !== undefined) subParts.push(`${ph.w} Вт`);
+          if (ph.a !== null && ph.a !== undefined) subParts.push(`${ph.a} А`);
+          return `
+            <div class="metric-chip">
+              <span class="metric-chip-label"><span class="dot dot-online"></span> ${name}</span>
+              <span class="metric-chip-val">${escapeHtml(vStr)}</span>
+              <span class="ats-phase-sub">${escapeHtml(subParts.join(" • ") || "—")}</span>
+            </div>
+          `;
+        })
+        .join("");
+    } else {
+      phasesGrid.hidden = true;
+    }
+  }
+
+  async function handleAtsCheck() {
+    if (state.serverless) {
+      sendServerlessCommand({ action: "ats_check" });
+      return;
+    }
+    const btn = $("btn-ats-check");
+    if (btn) btn.disabled = true;
+    haptic("light");
+    try {
+      const res = await apiCall("/api/ats/check", { method: "POST" });
+      if (res.ats) {
+        state.ats = res.ats;
+        renderAtsSection(state.ats);
+      }
+      haptic("success");
+      showToast("Статус АВР и фаз обновлён ⚡");
+    } catch (err) {
+      haptic("error");
+      showToast(err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
 
   function renderWifiSection(wifi) {
@@ -1665,6 +1781,11 @@
       refreshCurrentTab(true);
     };
 
+    const atsCheckBtn = $("btn-ats-check");
+    if (atsCheckBtn) {
+      atsCheckBtn.onclick = () => handleAtsCheck();
+    }
+
     $("btn-wifi-all-on").onclick = () => handleWifiToggle("on", "all");
     $("btn-wifi-all-off").onclick = () => handleWifiToggle("off", "all");
 
@@ -1860,6 +1981,7 @@
         state.user = snapUser;
         state.wifi = snapshot.wifi || null;
         state.adguard = snapshot.adguard || null;
+        state.ats = snapshot.ats || null;
         state.routers = snapshot.routers || [];
         state.clients = snapshot.clients || [];
         state.wolHosts = snapshot.wol_hosts || [];

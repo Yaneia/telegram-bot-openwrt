@@ -12,6 +12,7 @@ from typing import Dict, Any, List, Tuple, Set, Optional
 from wakeonlan import send_magic_packet
 
 from adguard_client import AdGuardClient, AdGuardConfig, AdGuardError
+from ats_client import AtsClient, AtsError, build_ats_config_from_settings_or_env
 from auth import AccessManager
 from dtek_client import DtekClient, DtekConfig, DtekError
 from openwrt_client import OpenWrtClient, RouterConfig, OpenWrtError
@@ -111,6 +112,9 @@ if dtek_cfg.get("enabled", True):
         )
     )
 
+ats_parsed_cfg = build_ats_config_from_settings_or_env(settings.get("ats"), BASE_DIR)
+ATS: Optional[AtsClient] = AtsClient(ats_parsed_cfg) if ats_parsed_cfg else None
+
 BOT_TOKEN: str = settings["bot_token"]
 wake_on_lan_hosts: Dict[str, Dict[str, str]] = settings["wake_on_lan_hosts"] or {}
 ADMIN_USER_IDS: Set[int] = {int(x) for x in (settings.get("admin_user_ids") or [])}
@@ -176,6 +180,7 @@ webapp_server = WebAppServer(
     port=WEBAPP_PORT,
     dev_mode=WEBAPP_DEV_MODE,
     dev_user_id=WEBAPP_DEV_USER_ID,
+    ats_client=ATS,
 )
 
 
@@ -198,7 +203,7 @@ def _format_user_list() -> str:
 async def build_user_state_tokens(
     user,
     bot_username: str = "",
-    max_per_button_len: int = 2100,
+    max_per_button_len: int = 1950,
 ) -> Dict[str, str]:
     snapshot = await build_serverless_snapshot(
         user_id=user.id,
@@ -212,6 +217,7 @@ async def build_user_state_tokens(
         bot_username=bot_username,
         unifi=UNIFI,
         dtek=DTEK,
+        ats=ATS,
         rpc_creds=RPC_CREDS,
     )
     combined_tok = encode_combined_snapshot_with_budget(
@@ -253,6 +259,7 @@ async def handle_rpc_request(req_data: Dict[str, Any]) -> Dict[str, Any]:
         bot_username="",
         unifi=UNIFI,
         dtek=DTEK,
+        ats=ATS,
         rpc_creds=RPC_CREDS,
     )
     return {
@@ -275,6 +282,23 @@ async def execute_miniapp_command(user_id: int, payload: Dict[str, Any]) -> str:
 
     if action == "refresh_state":
         return "🔄 Состояние пульта обновлено."
+
+    if action == "ats_check":
+        if ATS is None or not ATS.cfg.enabled:
+            return "⚠️ АВР не настроен."
+        try:
+            raw = await run_blocking(ATS.poll_sync, is_admin)
+            src = raw.get("active_source")
+            total_w = (raw.get("totals") or {}).get("total_power_W")
+            w_part = f" • {total_w} Вт" if total_w is not None else ""
+            if src == "A":
+                extra = " (возвращен с B на A)" if raw.get("enforced_to_source_a") else ""
+                return f"🟢 АВР: Source A (Сеть){extra}{w_part}"
+            if src == "B":
+                return f"🟡 АВР: Source B (Резерв){w_part}"
+            return "🔴 АВР и фазы ниже офлайн"
+        except Exception as e:
+            return f"❌ Ошибка опроса АВР: {e}"
 
     # 1. Guest Wi-Fi Toggle (allowed for 'user' and 'admin')
     # Supports target: "all" (both OpenWrt + UniFi guest), "openwrt" (all OpenWrt routers), "unifi" (all UniFi guest WLANs), or a specific router name
@@ -358,6 +382,18 @@ async def execute_miniapp_command(user_id: int, payload: Dict[str, Any]) -> str:
     # ---------------- Admin-Only Actions ----------------
     if not is_admin:
         return "⛔ Это действие доступно только администраторам."
+
+    if action == "ats_power_on_mode":
+        if ATS is None or not ATS.cfg.enabled:
+            return "⚠️ АВР не настроен."
+        mode = str(payload.get("mode") or "").strip().lower()
+        if mode not in ("on", "off", "memory"):
+            return "⚠️ Режим возврата питания должен быть on, off или memory."
+        try:
+            await run_blocking(ATS.poll_sync, True, 0.0, {"14": mode})
+            return f"⚙️ Режим АВР при возврате Source A установлен: {mode.upper()}."
+        except Exception as e:
+            return f"❌ Не удалось обновить DP 14 на АВР (возможно, Source A сейчас обесточен): {e}"
 
     # 2c. UniFi Admin Actions (Restart AP/Switch, LED toggle, PoE cycle, Client kick/block)
     if action.startswith("unifi_"):
@@ -554,7 +590,7 @@ def build_bot_application():
             return None
         if tokens is None:
             tokens = await build_user_state_tokens(
-                user, bot_username=bot_username, max_per_button_len=2100
+                user, bot_username=bot_username, max_per_button_len=1950
             )
         reply_kb = build_reply_keyboard_from_tokens(user.id, tokens)
         try:
@@ -564,7 +600,7 @@ def build_bot_application():
             if "too long" in str(e).lower():
                 log.warning("Reply markup exceeded limit (%s), retrying with compact budget...", e)
                 tokens = await build_user_state_tokens(
-                    user, bot_username=bot_username, max_per_button_len=1650
+                    user, bot_username=bot_username, max_per_button_len=1450
                 )
                 reply_kb = build_reply_keyboard_from_tokens(user.id, tokens)
                 await message.reply_text(text, reply_markup=reply_kb)
@@ -613,12 +649,13 @@ def build_bot_application():
                 )
                 button_rows.append(inline_admin_row)
 
-        button_rows.append(
-            [
-                InlineKeyboardButton("📶 WiFi", callback_data="menu_wifi"),
-                InlineKeyboardButton("🛡️ AdGuard", callback_data="menu_system_adguard"),
-            ]
-        )
+        menu_row = [
+            InlineKeyboardButton("📶 WiFi", callback_data="menu_wifi"),
+            InlineKeyboardButton("🛡️ AdGuard", callback_data="menu_system_adguard"),
+        ]
+        if is_admin and ATS is not None and ATS.cfg.enabled:
+            menu_row.append(InlineKeyboardButton("⚡ АВР", callback_data="menu_ats"))
+        button_rows.append(menu_row)
         if is_admin:
             button_rows.append(
                 [
@@ -807,6 +844,19 @@ def build_bot_application():
 
         await update.message.reply_text("\n".join(lines))
 
+    async def cmd_ats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not await ensure_admin(update):
+            return
+        if ATS is None or not ATS.cfg.enabled:
+            await update.message.reply_text("⚠️ АВР не настроен (задайте секцию `ats:` в `settings.yaml`).")
+            return
+        try:
+            raw = await run_blocking(ATS.poll_sync, True)
+            text = ATS.format_chat_message(raw, include_ip=True)
+        except Exception as e:
+            text = f"❌ Ошибка опроса АВР: {e}"
+        await update.message.reply_text(text)
+
     async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if "awaiting_admin_action" in context.user_data:
             context.user_data.pop("awaiting_admin_action", None)
@@ -824,6 +874,28 @@ def build_bot_application():
                 return
             await q.edit_message_text(
                 "Choose an option:", reply_markup=build_inline_menu_markup(uid)
+            )
+            return
+
+        if data == "menu_ats":
+            if not await ensure_admin(update):
+                return
+            if ATS is None or not ATS.cfg.enabled:
+                await q.edit_message_text("⚠️ АВР не настроен.", reply_markup=create_reply_markup([[("⬅️ Back", "menu_main")]]))
+                return
+            try:
+                raw = await run_blocking(ATS.poll_sync, True)
+                txt = ATS.format_chat_message(raw, include_ip=True)
+            except Exception as e:
+                txt = f"❌ Ошибка опроса АВР: {e}"
+            await q.edit_message_text(
+                txt,
+                reply_markup=create_reply_markup(
+                    [
+                        [("🔄 Обновить", "menu_ats")],
+                        [("⬅️ Back", "menu_main")],
+                    ]
+                ),
             )
             return
 
@@ -1165,6 +1237,39 @@ def build_bot_application():
 
     rpc_bridge_instance: Optional[ServerlessRpcBridge] = None
 
+    async def _notify_admins_ats_transition(
+        application: Application,
+        raw: Dict[str, Any],
+        old_code: Optional[str],
+        prev_duration_sec: int,
+    ) -> None:
+        mins, secs = divmod(prev_duration_sec, 60)
+        hours, mins = divmod(mins, 60)
+        if hours > 0:
+            dur_str = f"{hours}ч {mins}м"
+        elif mins > 0:
+            dur_str = f"{mins}м {secs}с"
+        else:
+            dur_str = f"{secs}с"
+
+        code_labels = {
+            "SOURCE_A": "Source A (Сеть)",
+            "SOURCE_B": "Source B (Резерв)",
+            "SOURCE_B_FORCED": "Source B (Принудительный)",
+            "ALL_OFFLINE": "Оба ввода обесточены",
+        }
+        old_label = code_labels.get(old_code or "", old_code or "—")
+
+        text = (
+            f"{ATS.format_chat_message(raw, include_ip=True)}\n\n"
+            f"⏱ Предыдущий режим ({old_label}) длился: {dur_str}"
+        )
+        for admin_id in sorted(ADMIN_USER_IDS):
+            try:
+                await application.bot.send_message(chat_id=admin_id, text=text)
+            except Exception as exc:
+                log.warning("Не удалось отправить уведомление АВР админу %s: %s", admin_id, exc)
+
     async def post_init(application: Application) -> None:
         nonlocal rpc_bridge_instance
         if WEBAPP_LOCAL_SERVER_ENABLED:
@@ -1180,6 +1285,13 @@ def build_bot_application():
                 handle_rpc_Async=handle_rpc_request,
             )
             rpc_bridge_instance.start()
+        if ATS is not None and ATS.cfg.enabled:
+            ATS.start_background_monitor(
+                executor=_executor,
+                on_transition=lambda raw, old_code, dur: _notify_admins_ats_transition(
+                    application, raw, old_code, dur
+                ),
+            )
         try:
             # Ensure no global WebApp menu button is exposed to unauthorized users
             await application.bot.set_chat_menu_button(menu_button=MenuButtonDefault())
@@ -1187,6 +1299,8 @@ def build_bot_application():
             log.debug("Could not reset default chat menu button: %s", e)
 
     async def post_shutdown(application: Application) -> None:
+        if ATS is not None:
+            await ATS.stop_background_monitor()
         if rpc_bridge_instance is not None:
             rpc_bridge_instance.stop()
         if WEBAPP_LOCAL_SERVER_ENABLED:
@@ -1208,6 +1322,8 @@ def build_bot_application():
     app.add_handler(CommandHandler("userdel", cmd_userdel))
     app.add_handler(CommandHandler("listusers", cmd_listusers))
     app.add_handler(CommandHandler("dtek", cmd_dtek))
+    app.add_handler(CommandHandler("ats", cmd_ats))
+    app.add_handler(CommandHandler("power", cmd_ats))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, on_webapp_data))

@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Any, Optional
 
 from adguard_client import AdGuardClient
+from ats_client import AtsClient
 from auth import AccessManager
 from dtek_client import DtekClient
 from openwrt_client import OpenWrtClient
@@ -88,6 +89,7 @@ async def build_serverless_snapshot(
     bot_username: str = "",
     unifi: Optional[UniFiClient] = None,
     dtek: Optional[DtekClient] = None,
+    ats: Optional[AtsClient] = None,
     rpc_creds: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """
@@ -152,10 +154,17 @@ async def build_serverless_snapshot(
         except Exception as e:
             return {"configured": True, "ok": False, "enabled": False, "error": str(e)}
 
+    async def _fetch_ats():
+        if ats is None or not ats.cfg.enabled:
+            return {"configured": False}
+        return await run_blocking(ats.get_miniapp_snapshot, False, is_admin)
+
     tasks = [_fetch_wifi(n, c) for n, c in router_clients.items()]
     ag_task = asyncio.create_task(_fetch_ag())
+    ats_task = asyncio.create_task(_fetch_ats())
     await asyncio.gather(*tasks)
     adguard_data = await ag_task
+    ats_data = await ats_task
 
     ordered_wifi = [routers_wifi[k] for k in sorted(routers_wifi.keys())]
     any_wifi_on = any(r.get("enabled") for r in ordered_wifi if r.get("ok"))
@@ -171,6 +180,7 @@ async def build_serverless_snapshot(
         "routers": ordered_wifi,
     }
     snapshot["adguard"] = adguard_data
+    snapshot["ats"] = ats_data
 
     # 1b. If UniFi is configured and user is not admin, fetch only guest WLANs for Home screen
     if unifi is not None and not is_admin:
@@ -329,7 +339,7 @@ async def build_serverless_snapshot(
 
 def encode_combined_snapshot_with_budget(
     snapshot: Dict[str, Any],
-    max_len: int = 2100,
+    max_len: int = 1950,
 ) -> str:
     """
     Encode the complete combined snapshot (all 5 tabs: Home, Network, UniFi, DTEK, Admin + OpenWrt clients)
@@ -337,6 +347,14 @@ def encode_combined_snapshot_with_budget(
     Always preserves full DTEK stats (users, clicks, slots, notifications, cache, recent_users).
     """
     snap_copy = dict(snapshot)
+    if isinstance(snap_copy.get("wifi"), dict) and snap_copy["wifi"].get("routers"):
+        snap_copy["wifi"] = {
+            **snap_copy["wifi"],
+            "routers": [
+                {k: v for k, v in r.items() if k != "interfaces"}
+                for r in snap_copy["wifi"]["routers"]
+            ],
+        }
     clients = list(snap_copy.get("clients") or [])
     token = encode_state_token(snap_copy)
 
@@ -363,6 +381,28 @@ def encode_combined_snapshot_with_budget(
         new_count = max(8, int(len(clients) * 0.8) - 1)
         clients = clients[:new_count]
         snap_copy["clients"] = clients
+        token = encode_state_token(snap_copy)
+
+    # Step 4: Safety fallback if still over budget (background RPC loads untruncated state on open)
+    if len(token) > max_len and isinstance(snap_copy.get("dtek"), dict) and snap_copy["dtek"].get("configured"):
+        d_copy = dict(snap_copy["dtek"])
+        d_copy["recent_users"] = (d_copy.get("recent_users") or [])[:3]
+        if isinstance(d_copy.get("slots"), dict):
+            d_copy["slots"] = {**d_copy["slots"], "top_queues": (d_copy["slots"].get("top_queues") or [])[:4]}
+        snap_copy["dtek"] = d_copy
+        token = encode_state_token(snap_copy)
+
+    while len(token) > max_len and len(clients) > 2:
+        clients = clients[: max(2, len(clients) // 2)]
+        snap_copy["clients"] = clients
+        token = encode_state_token(snap_copy)
+
+    if len(token) > max_len and isinstance(snap_copy.get("dtek"), dict) and snap_copy["dtek"].get("configured"):
+        snap_copy["dtek"] = {**snap_copy["dtek"], "recent_users": [], "cache": []}
+        token = encode_state_token(snap_copy)
+
+    if len(token) > max_len and clients:
+        snap_copy["clients"] = []
         token = encode_state_token(snap_copy)
 
     return token
@@ -428,12 +468,13 @@ def split_snapshot_into_app_tokens(
     if snapshot.get("rpc"):
         base["rpc"] = snapshot["rpc"]
 
-    # 1. Home token (OpenWrt Guest Wi-Fi + AdGuard + UniFi Guest WLANs)
+    # 1. Home token (OpenWrt Guest Wi-Fi + AdGuard + ATS Power + UniFi Guest WLANs)
     home_snap: Dict[str, Any] = {
         **base,
         "scope": "home",
         "wifi": snapshot.get("wifi"),
         "adguard": snapshot.get("adguard"),
+        "ats": snapshot.get("ats"),
     }
     unifi_raw = snapshot.get("unifi")
     if isinstance(unifi_raw, dict) and unifi_raw.get("configured"):
