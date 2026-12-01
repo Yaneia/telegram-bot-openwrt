@@ -410,12 +410,17 @@ def encode_combined_snapshot_with_budget(
         snap_copy["clients"] = clients
         token = encode_state_token(snap_copy)
 
+    # Drop the DTEK cache first, then clients; the users list is the very last thing to go
     if len(token) > max_len and isinstance(snap_copy.get("dtek"), dict) and snap_copy["dtek"].get("configured"):
-        snap_copy["dtek"] = {**snap_copy["dtek"], "recent_users": [], "cache": []}
+        snap_copy["dtek"] = {**snap_copy["dtek"], "cache": []}
         token = encode_state_token(snap_copy)
 
     if len(token) > max_len and clients:
         snap_copy["clients"] = []
+        token = encode_state_token(snap_copy)
+
+    if len(token) > max_len and isinstance(snap_copy.get("dtek"), dict) and snap_copy["dtek"].get("configured"):
+        snap_copy["dtek"] = {**snap_copy["dtek"], "recent_users": []}
         token = encode_state_token(snap_copy)
 
     return token

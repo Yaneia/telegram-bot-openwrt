@@ -472,13 +472,16 @@ class DtekClient:
             recent_users: List[Dict[str, Any]] = []
             if "users" in tables:
                 try:
+                    uc = self._table_columns(conn, "users")
+                    id_col = next((c for c in ("user_id", "id", "chat_id", "telegram_id", "uid") if c in uc), None)
+                    if not id_col:
+                        raise DtekError(f"users: нет колонки id (есть: {sorted(uc)})")
+                    sel = [f"{id_col} AS user_id"]
+                    for col in ("username", "first_name", "is_active", "updated_at", "created_at"):
+                        sel.append(col if col in uc else f"NULL AS {col}")
+                    order_col = "updated_at" if "updated_at" in uc else ("created_at" if "created_at" in uc else id_col)
                     u_rows = conn.execute(
-                        """
-                        SELECT user_id, username, first_name, is_active, updated_at
-                        FROM users
-                        ORDER BY updated_at DESC
-                        LIMIT 25;
-                        """
+                        f"SELECT {', '.join(sel)} FROM users ORDER BY {order_col} DESC LIMIT 25;"
                     ).fetchall()
                     for ur in u_rows:
                         uid = int(ur["user_id"])
@@ -487,8 +490,8 @@ class DtekClient:
                             "user_id": uid,
                             "username": str(ur["username"] or ""),
                             "first_name": str(ur["first_name"] or ""),
-                            "active": bool(ur["is_active"]),
-                            "updated_at": str(c_info.get("last_seen") or ur["updated_at"] or ""),
+                            "active": bool(ur["is_active"]) if ur["is_active"] is not None else True,
+                            "updated_at": str(c_info.get("last_seen") or ur["updated_at"] or ur["created_at"] or ""),
                             "slots": slots_by_user.get(uid, []),
                             "clicks_total": int(c_info.get("clicks_total", 0)),
                             "clicks_24h": int(c_info.get("clicks_24h", 0)),
