@@ -47,18 +47,21 @@ export async function decodeStateToken(token) {
 }
 
 export function extractHashStateToken() {
-  const searchParams = new URLSearchParams(window.location.search);
-  const qState = searchParams.get("state");
-  if (qState) {
-    return qState.split("#")[0];
+  if (typeof window !== "undefined" && window.__TMA_BOOTSTRAP_STATE__) {
+    return String(window.__TMA_BOOTSTRAP_STATE__);
   }
 
   const rawHash = window.location.hash.replace(/^#/, "");
   if (!rawHash) return null;
-  const firstFragment = rawHash.split("#")[0];
-  const params = new URLSearchParams(firstFragment);
-  const hState = params.get("state");
-  return hState ? hState.split("#")[0] : null;
+  const segments = rawHash.split("#").filter(Boolean);
+  for (const seg of segments) {
+    const params = new URLSearchParams(seg);
+    const hState = params.get("state");
+    if (hState) {
+      return hState.split("#")[0];
+    }
+  }
+  return null;
 }
 
 export function resolveTelegramContext() {

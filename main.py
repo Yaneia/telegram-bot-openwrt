@@ -429,6 +429,13 @@ def create_runtime(
 
 
 # ---------------- Telegram Bot Setup ----------------
+def format_webapp_url(static_url: str, app_name: str, state_token: str) -> str:
+    """Build Mini App URL keeping state_token strictly inside #fragment (never HTTP query)."""
+    base_url = static_url.split("#", 1)[0]
+    sep = "&" if "?" in base_url else "?"
+    return f"{base_url}{sep}app={app_name}#state={state_token}"
+
+
 def build_bot_application(runtime: BotRuntime):
     from telegram import (
         Update,
@@ -460,8 +467,7 @@ def build_bot_application(runtime: BotRuntime):
         )
 
     def _app_url(app_name: str, state_token: str) -> str:
-        sep = "&" if "?" in runtime.webapp_static_url else "?"
-        return f"{runtime.webapp_static_url}{sep}app={app_name}&state={state_token}"
+        return format_webapp_url(runtime.webapp_static_url, app_name, state_token)
 
     def build_reply_keyboard_from_tokens(
         tokens: Dict[str, str]

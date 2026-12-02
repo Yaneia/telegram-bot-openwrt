@@ -492,6 +492,27 @@ class TestControlPlaneWebAppAndRuntime(unittest.IsolatedAsyncioTestCase):
         finally:
             await rt.shutdown()
 
+    async def test_sec04_fragment_url_preinit_and_referrer_policy(self):
+        url = bot_main.format_webapp_url("https://example.github.io/app/", "home", "z.SECRET")
+        self.assertEqual(url, "https://example.github.io/app/?app=home#state=z.SECRET")
+        before_hash, _, after_hash = url.partition("#")
+        self.assertNotIn("state=", before_hash)
+        self.assertEqual(after_hash, "state=z.SECRET")
+
+        st, body, ctype = await self.server._route_request("GET", "/js/preinit.js", {}, {}, b"")
+        self.assertEqual(st, 200)
+        self.assertIn("application/javascript", ctype)
+        self.assertIn(b"__TMA_BOOTSTRAP_STATE__", body)
+
+        st, html_bytes, _ = await self.server._route_request("GET", "/", {}, {}, b"")
+        self.assertEqual(st, 200)
+        html_text = html_bytes.decode("utf-8")
+        self.assertIn('name="referrer" content="no-referrer"', html_text)
+        preinit_pos = html_text.find("./js/preinit.js")
+        tg_pos = html_text.find("telegram-web-app.js")
+        self.assertGreater(preinit_pos, -1)
+        self.assertGreater(tg_pos, preinit_pos)
+
 
 if __name__ == "__main__":
     unittest.main()
