@@ -1,8 +1,43 @@
 import base64
 import logging
+import re
 from typing import Any, Optional
 
 _audit_logger = logging.getLogger("audit")
+
+_MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_UNSAFE_NAME_CHARS_RE = re.compile(r"[\x00-\x1f\x7f'\"`$\\;|&<>()]")
+
+
+def normalize_mac(val: Any, reject_zero: bool = False) -> Optional[str]:
+    """Validate and normalize MAC address to lowercase colon-separated 'aa:bb:cc:dd:ee:ff'."""
+    if not isinstance(val, str):
+        return None
+    s = val.strip().lower().replace("-", ":")
+    if not _MAC_RE.fullmatch(s):
+        return None
+    if reject_zero and s == "00:00:00:00:00:00":
+        return None
+    return s
+
+
+def validate_safe_id(val: Any, max_len: int = 64) -> Optional[str]:
+    """Validate REST/resource identifiers (alphanumeric, '_' or '-') to block path traversal."""
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s or len(s) > max_len or not _SAFE_ID_RE.fullmatch(s):
+        return None
+    return s
+
+
+def sanitize_hostname(val: Any, max_len: int = 64) -> str:
+    """Strip shell metacharacters and control bytes from hostnames/display names."""
+    raw = "" if val is None else str(val)
+    cleaned = _UNSAFE_NAME_CHARS_RE.sub("", raw)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:max_len]
 
 
 def b64url_encode(data: bytes) -> str:

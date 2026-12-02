@@ -8,7 +8,7 @@ from wakeonlan import send_magic_packet
 from adguard_client import AdGuardClient, AdGuardError
 from ats_client import AtsClient
 from auth import AccessManager
-from codec_utils import audit_log, parse_int
+from codec_utils import audit_log, normalize_mac, parse_int, sanitize_hostname, validate_safe_id
 from dtek_client import DtekClient
 from ecoflow_client import EcoflowClient
 from openwrt_client import OpenWrtClient, OpenWrtError
@@ -504,11 +504,11 @@ class ControlPlane:
         if action == "unifi_wlan_toggle":
             if self.unifi is None:
                 return _err(400, "⚠️ UniFi Controller не настроен в settings.yaml.")
-            wlan_id = str(payload.get("wlan_id") or "").strip()
-            wlan_name = str(payload.get("name") or wlan_id)
-            enabled = bool(payload.get("enabled", True))
+            wlan_id = validate_safe_id(payload.get("wlan_id"))
             if not wlan_id:
-                return _err(400, "⚠️ Не указан идентификатор сети UniFi.")
+                return _err(400, "⚠️ Некорректный идентификатор сети UniFi.")
+            wlan_name = sanitize_hostname(payload.get("name")) or wlan_id
+            enabled = bool(payload.get("enabled", True))
             try:
                 if not is_admin:
                     wlans = await self.run_blocking(self.unifi.get_wlans)
@@ -535,24 +535,32 @@ class ControlPlane:
                 return _err(400, "⚠️ UniFi Controller не настроен в settings.yaml.")
             try:
                 if action == "unifi_device_restart":
-                    mac = str(payload.get("mac") or "").strip()
-                    dname = str(payload.get("name") or mac)
+                    mac = normalize_mac(payload.get("mac"), reject_zero=True)
+                    if not mac:
+                        return _err(400, "⚠️ Некорректный MAC-адрес устройства.")
+                    dname = sanitize_hostname(payload.get("name")) or mac
                     await self.run_blocking(self.unifi.restart_device, mac)
                     audit_log(user_id, role, source, action, mac, "ok")
                     return _ok(f"🔄 Перезагрузка точки/устройства UniFi «{dname}» запущена.")
                 if action == "unifi_device_led":
-                    dev_id = str(payload.get("device_id") or "").strip()
+                    dev_id = validate_safe_id(payload.get("device_id"))
+                    if not dev_id:
+                        return _err(400, "⚠️ Некорректный идентификатор устройства UniFi.")
                     mode = str(payload.get("mode") or "default").lower()
-                    dname = str(payload.get("name") or dev_id)
+                    if mode not in ("on", "off", "default"):
+                        return _err(400, "⚠️ Некорректный режим LED.")
+                    dname = sanitize_hostname(payload.get("name")) or dev_id
                     await self.run_blocking(self.unifi.set_device_led, dev_id, mode)
                     audit_log(user_id, role, source, action, f"{dev_id}:{mode}", "ok")
                     return _ok(f"💡 Индикатор LED на «{dname}» переключен в режим: {mode.upper()}.")
                 if action == "unifi_poe_cycle":
-                    mac = str(payload.get("mac") or "").strip()
+                    mac = normalize_mac(payload.get("mac"), reject_zero=True)
+                    if not mac:
+                        return _err(400, "⚠️ Некорректный MAC-адрес свитча.")
                     port_idx = parse_int(payload.get("port_idx"), min_val=1, max_val=64)
                     if port_idx is None:
                         return _err(400, "⚠️ Некорректный номер PoE-порта (ожидается 1–64).")
-                    pname = str(payload.get("name") or f"Port {port_idx}")
+                    pname = sanitize_hostname(payload.get("name")) or f"Port {port_idx}"
                     await self.run_blocking(self.unifi.power_cycle_poe_port, mac, port_idx)
                     audit_log(user_id, role, source, action, f"{mac}:{port_idx}", "ok")
                     return _ok(f"⚡ Перезагрузка питания PoE запущена на порту «{pname}».")
@@ -566,14 +574,14 @@ class ControlPlane:
             host_cfg = self.wol_hosts.get(host_name)
             if not host_cfg:
                 return _err(404, f"⚠️ Хост '{host_name}' не найден или не задан MAC.")
-            mac = host_cfg.get("mac")
-            if not mac:
-                return _err(400, f"⚠️ Для хоста '{host_name}' не задан MAC.")
+            clean_mac = normalize_mac(host_cfg.get("mac"), reject_zero=True)
+            if not clean_mac:
+                return _err(400, f"⚠️ Некорректный MAC для хоста '{host_name}'.")
             ip_broadcast = host_cfg.get("ip") or "255.255.255.255"
             try:
-                await self.run_blocking(send_magic_packet, mac, ip_address=ip_broadcast)
-                audit_log(user_id, role, source, "wol_wake", f"{host_name}:{mac}", "ok")
-                return _ok(f"⚡ Magic Packet отправлен на {host_name} ({mac}).")
+                await self.run_blocking(send_magic_packet, clean_mac, ip_address=ip_broadcast)
+                audit_log(user_id, role, source, "wol_wake", f"{host_name}:{clean_mac}", "ok")
+                return _ok(f"⚡ Magic Packet отправлен на {host_name} ({clean_mac}).")
             except Exception as e:
                 audit_log(user_id, role, source, "wol_wake", host_name, "err")
                 return _err(500, f"❌ Ошибка WOL для {host_name}: {e}")

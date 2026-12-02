@@ -416,6 +416,56 @@ class TestControlPlaneWebAppAndRuntime(unittest.IsolatedAsyncioTestCase):
         finally:
             await rt.shutdown()
 
+    async def test_sec02_injection_and_identifier_validation(self):
+        # 1. OpenWrtClient rejects shell-injected UCI identifiers and cleans rogue DHCP hostnames / MACs
+        bad_owrt = OpenWrtClient(
+            RouterConfig(ip="10.0.0.1", password="pw", guest_network_device="guest'; reboot #")
+        )
+        with self.assertRaises(OpenWrtError):
+            bad_owrt.get_guest_devices()
+        with self.assertRaises(OpenWrtError):
+            bad_owrt.uci_set("wireless", "bad;cmd", "disabled", "1")
+        bad_owrt.close()
+
+        good_owrt = OpenWrtClient(RouterConfig(ip="10.0.0.1", password="pw"))
+        good_owrt.sys_exec = lambda _cmd: (
+            "1000 aa:bb:cc:dd:ee:01 10.0.0.51 evil$(reboot)'\"host\n"
+            "1000 bad_mac';reboot 10.0.0.52 ignored\n"
+            "---ARP---\n"
+            "IP address HW type Flags HW address Mask Device\n"
+            "10.0.0.51 0x1 0x2 AA:BB:CC:DD:EE:01 * br-lan\n"
+            "---UCI_DHCP---\n"
+        )
+        clients = good_owrt.get_connected_clients()
+        self.assertEqual(len(clients), 1)
+        self.assertEqual(clients[0]["mac"], "aa:bb:cc:dd:ee:01")
+        self.assertEqual(clients[0]["hostname"], "evilreboothost")
+        good_owrt.close()
+
+        # 2. UniFiClient rejects traversal IDs and injected MACs
+        u = UniFiClient(UniFiConfig(base_url="https://127.0.0.1:11443", api_key="k", site="default"))
+        with self.assertRaises(UniFiError):
+            u.toggle_wlan("../cmd/devmgr", True)
+        with self.assertRaises(UniFiError):
+            u.set_device_led("../../x", "on")
+        with self.assertRaises(UniFiError):
+            u.restart_device("aa:bb';reboot")
+        with self.assertRaises(UniFiError):
+            u.power_cycle_poe_port("00:00:00:00:00:00", 1)
+        u.close()
+
+        # 3. ControlPlane rejects malformed UniFi IDs, LED modes, and MACs with 400
+        for bad_payload in (
+            {"action": "unifi_wlan_toggle", "wlan_id": "../admin", "enabled": True},
+            {"action": "unifi_device_restart", "mac": "aa:bb';reboot"},
+            {"action": "unifi_device_led", "device_id": "../../x", "mode": "on"},
+            {"action": "unifi_device_led", "device_id": "d1", "mode": "blink;reboot"},
+            {"action": "unifi_poe_cycle", "mac": "bad_mac", "port_idx": 1},
+        ):
+            res = await self.cp.execute_command(1001, bad_payload)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status_code"], 400)
+
 
 if __name__ == "__main__":
     unittest.main()

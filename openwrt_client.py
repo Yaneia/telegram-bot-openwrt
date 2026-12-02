@@ -1,4 +1,5 @@
 import json
+import re
 import time
 from dataclasses import dataclass
 from typing import Optional, Dict, Any, Union, List
@@ -8,9 +9,21 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 import urllib3
 
+from codec_utils import normalize_mac, sanitize_hostname
+
 
 class OpenWrtError(Exception):
     pass
+
+
+_UCI_TOKEN_RE = re.compile(r"^[A-Za-z0-9_@\[\]-]{1,64}$")
+
+
+def _check_uci_token(val: str, label: str = "UCI identifier") -> str:
+    s = str(val or "").strip()
+    if not _UCI_TOKEN_RE.fullmatch(s):
+        raise OpenWrtError(f"Invalid {label}: {val!r}")
+    return s
 
 
 @dataclass
@@ -137,19 +150,26 @@ class OpenWrtClient:
         return body.get("result")
 
     def uci_get(self, package: str, section: str, option: Optional[str] = None) -> Any:
-        params = [package, section] + ([option] if option else [])
+        pkg = _check_uci_token(package, "UCI package")
+        sec = _check_uci_token(section, "UCI section")
+        params = [pkg, sec] + ([_check_uci_token(option, "UCI option")] if option else [])
         return self._call("uci", "get", params)
 
     def uci_get_all(self, package: str, section: Optional[str] = None) -> Any:
-        params = [package] + ([section] if section else [])
+        pkg = _check_uci_token(package, "UCI package")
+        params = [pkg] + ([_check_uci_token(section, "UCI section")] if section else [])
         return self._call("uci", "get_all", params)
 
     def uci_set(self, package: str, section: str, option: str, value: str) -> Any:
-        return self._call("uci", "set", [package, section, option, value])
+        pkg = _check_uci_token(package, "UCI package")
+        sec = _check_uci_token(section, "UCI section")
+        opt = _check_uci_token(option, "UCI option")
+        return self._call("uci", "set", [pkg, sec, opt, value])
 
     def uci_commit(self, package: str) -> bool:
         # LuCI UCI returns true on success.
-        return bool(self._call("uci", "commit", [package]))
+        pkg = _check_uci_token(package, "UCI package")
+        return bool(self._call("uci", "commit", [pkg]))
 
     def sys_exec(self, cmd: str) -> str:
         """Run a command via LuCI RPC sys.exec (requires luci-mod-rpc)."""
@@ -175,7 +195,7 @@ class OpenWrtClient:
             raise OpenWrtError(f"Invalid guest_network_device format on {self.cfg.ip}")
         if not devices:
             raise OpenWrtError(f"No valid network devices found in config for {self.cfg.ip}")
-        return devices
+        return [_check_uci_token(d, "guest_network_device") for d in devices]
 
     def get_guest_wifi_status(self) -> Dict[str, Any]:
         """
@@ -303,8 +323,8 @@ class OpenWrtClient:
         release = board.get("release") or {}
         return {
             "ip": self.cfg.ip,
-            "hostname": board.get("hostname") or self.cfg.ip,
-            "model": board.get("model") or board.get("board_name") or "OpenWrt Router",
+            "hostname": sanitize_hostname(board.get("hostname")) or self.cfg.ip,
+            "model": sanitize_hostname(board.get("model") or board.get("board_name")) or "OpenWrt Router",
             "version": f"{release.get('distribution', 'OpenWrt')} {release.get('version', '')}".strip(),
             "kernel": board.get("kernel") or "",
             "uptime_seconds": int(info.get("uptime") or 0),
@@ -354,10 +374,10 @@ class OpenWrtClient:
         static_ip_by_mac: Dict[str, str] = {}
         for sh in static_hosts.values():
             mac_raw = sh.get("mac", "")
-            name_raw = sh.get("name", "")
+            name_raw = sanitize_hostname(sh.get("name", ""))
             ip_raw = sh.get("ip", "")
             for m in mac_raw.replace(",", " ").split():
-                m_low = m.strip().lower()
+                m_low = normalize_mac(m, reject_zero=True)
                 if m_low:
                     if name_raw:
                         static_name_by_mac[m_low] = name_raw
@@ -370,8 +390,8 @@ class OpenWrtClient:
             cols = line.split()
             if len(cols) >= 6:
                 ip_addr, _hw_type, flags, mac, _mask, dev = cols[:6]
-                mac_norm = mac.lower()
-                if mac_norm == "00:00:00:00:00:00":
+                mac_norm = normalize_mac(mac, reject_zero=True)
+                if not mac_norm:
                     continue
                 is_reachable = flags.lower() != "0x0"
                 arp_by_mac[mac_norm] = {
@@ -386,12 +406,14 @@ class OpenWrtClient:
             cols = line.split()
             if len(cols) >= 4:
                 expiry, mac, ip_addr, hostname = cols[:4]
-                mac_norm = mac.lower()
+                mac_norm = normalize_mac(mac, reject_zero=True)
+                if not mac_norm:
+                    continue
                 arp_entry = arp_by_mac.get(mac_norm, {})
+                clean_lease_name = sanitize_hostname(hostname) if hostname and hostname != "*" else ""
                 resolved_name = (
-                    hostname
-                    if hostname and hostname != "*"
-                    else static_name_by_mac.get(mac_norm, mac_norm)
+                    clean_lease_name
+                    or static_name_by_mac.get(mac_norm, mac_norm)
                 )
                 clients_by_mac[mac_norm] = {
                     "hostname": resolved_name,

@@ -13,7 +13,14 @@ from tests._stubs import install_missing_stubs
 install_missing_stubs()
 
 from auth import AccessManager, verify_telegram_init_data
-from codec_utils import b64url_decode, b64url_encode, parse_int
+from codec_utils import (
+    b64url_decode,
+    b64url_encode,
+    normalize_mac,
+    parse_int,
+    sanitize_hostname,
+    validate_safe_id,
+)
 from state_codec import (
     decode_state_token,
     encode_combined_snapshot_with_budget,
@@ -45,6 +52,18 @@ class TestUtilsAuthAndCodec(unittest.TestCase):
         self.assertIsNone(parse_int("abc"))
         raw = b"\x00\xffhello-codec"
         self.assertEqual(b64url_decode(b64url_encode(raw)), raw)
+
+    def test_sec02_mac_id_and_hostname_validators(self):
+        self.assertEqual(normalize_mac("AA-BB-CC-DD-EE-FF"), "aa:bb:cc:dd:ee:ff")
+        self.assertEqual(normalize_mac("00:00:00:00:00:00"), "00:00:00:00:00:00")
+        self.assertIsNone(normalize_mac("00:00:00:00:00:00", reject_zero=True))
+        self.assertIsNone(normalize_mac("aa:bb:cc:dd:ee:ff'; reboot #"))
+        self.assertIsNone(normalize_mac("not-a-mac"))
+        self.assertEqual(validate_safe_id("abc_123-XYZ"), "abc_123-XYZ")
+        self.assertIsNone(validate_safe_id("../self/sites"))
+        self.assertIsNone(validate_safe_id("id;rm -rf /"))
+        self.assertEqual(sanitize_hostname("My-PC'; $(reboot) `id`"), "My-PC reboot id")
+        self.assertEqual(sanitize_hostname("a" * 100), "a" * 64)
 
     def test_init_data_and_access_manager(self):
         bot_token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"

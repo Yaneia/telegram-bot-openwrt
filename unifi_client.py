@@ -9,6 +9,8 @@ import urllib3
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from codec_utils import normalize_mac, sanitize_hostname, validate_safe_id
+
 log = logging.getLogger("unifi")
 
 
@@ -126,9 +128,12 @@ class UniFiClient:
         raise UniFiError(f"UniFi login failed ({self.base_url}): {last_err}")
 
     def _site_url(self, subpath: str) -> str:
+        site_id = validate_safe_id(self.cfg.site, max_len=64)
+        if not site_id:
+            raise UniFiError(f"Invalid UniFi site identifier: {self.cfg.site!r}")
         prefix = "/proxy/network" if self._is_unifi_os is not False else ""
         clean = subpath.lstrip("/")
-        return f"{self.base_url}{prefix}/api/s/{self.cfg.site}/{clean}"
+        return f"{self.base_url}{prefix}/api/s/{site_id}/{clean}"
 
     def _request(
         self,
@@ -218,17 +223,25 @@ class UniFiClient:
         try:
             sites = self._request("GET", raw_path="api/self/sites")
             if isinstance(sites, list) and sites:
-                names = [str(s.get("name") or "") for s in sites if isinstance(s, dict)]
-                if self.cfg.site not in names:
+                names = [
+                    s_id
+                    for s in sites
+                    if isinstance(s, dict)
+                    for s_id in [validate_safe_id(str(s.get("name") or ""), max_len=64)]
+                    if s_id
+                ]
+                if names and self.cfg.site not in names:
                     # Check if user passed site 'desc' instead of internal 'name', or fall back to first site
                     matched = next(
                         (
-                            str(s.get("name"))
+                            s_id
                             for s in sites
                             if isinstance(s, dict)
                             and str(s.get("desc") or "").lower() == self.cfg.site.lower()
+                            for s_id in [validate_safe_id(str(s.get("name") or ""), max_len=64)]
+                            if s_id
                         ),
-                        names[0] if names else self.cfg.site,
+                        names[0],
                     )
                     if matched:
                         log.info("UniFi resolved site '%s' -> '%s'", self.cfg.site, matched)
@@ -243,6 +256,9 @@ class UniFiClient:
         if not self.cfg.api_key and not self._logged_in_at:
             self.authenticate()
         self._ensure_site_resolved()
+        site_id = validate_safe_id(self.cfg.site, max_len=64)
+        if not site_id:
+            raise UniFiError(f"Invalid UniFi site identifier: {self.cfg.site!r}")
 
         wlans = self.get_wlans()
         raw_devices = self._request("GET", "stat/device") or []
@@ -252,7 +268,7 @@ class UniFiClient:
         if not raw_clients:
             try:
                 v2_body = self._request(
-                    "GET", raw_path=f"v2/api/site/{self.cfg.site}/clients/active"
+                    "GET", raw_path=f"v2/api/site/{site_id}/clients/active"
                 )
                 if isinstance(v2_body, list):
                     raw_clients = v2_body
@@ -265,8 +281,9 @@ class UniFiClient:
         for d in raw_devices:
             if not isinstance(d, dict):
                 continue
-            mac = str(d.get("mac") or "").lower()
-            name = str(d.get("name") or d.get("model") or mac)
+            raw_mac = str(d.get("mac") or "").lower()
+            mac = normalize_mac(raw_mac, reject_zero=True) or raw_mac
+            name = sanitize_hostname(d.get("name") or d.get("model") or mac) or mac or "UniFi Device"
             if mac:
                 ap_names_by_mac[mac] = name
 
@@ -308,14 +325,15 @@ class UniFiClient:
         for c in raw_clients:
             if not isinstance(c, dict):
                 continue
-            mac = str(c.get("mac") or "").lower()
-            hostname = str(
+            raw_mac = str(c.get("mac") or "").lower()
+            mac = normalize_mac(raw_mac, reject_zero=True) or raw_mac
+            hostname = sanitize_hostname(
                 c.get("name")
                 or c.get("display_name")
                 or c.get("hostname")
                 or c.get("oui")
                 or mac
-            )
+            ) or mac
             ap_mac = str(c.get("ap_mac") or c.get("uplink_mac") or "").lower()
             signal = c.get("signal") if c.get("signal") is not None else c.get("rssi")
             is_wired = bool(c.get("is_wired", False)) or str(c.get("type") or "").upper() == "WIRED"
@@ -353,9 +371,10 @@ class UniFiClient:
 
     # ---------------- Actions & Mutations ----------------
     def toggle_wlan(self, wlan_id: str, enabled: bool) -> bool:
-        if not wlan_id:
-            raise UniFiError("Missing wlan_id")
-        self._request("PUT", f"rest/wlanconf/{wlan_id}", {"enabled": bool(enabled)})
+        clean_id = validate_safe_id(wlan_id)
+        if not clean_id:
+            raise UniFiError("Invalid wlan_id")
+        self._request("PUT", f"rest/wlanconf/{clean_id}", {"enabled": bool(enabled)})
         return True
 
     def toggle_guest_wlans(self, enabled: bool) -> int:
@@ -370,21 +389,28 @@ class UniFiClient:
         return count
 
     def restart_device(self, device_mac: str) -> bool:
-        if not device_mac:
-            raise UniFiError("Missing device MAC")
-        self._request("POST", "cmd/devmgr", {"cmd": "restart", "mac": device_mac.lower()})
+        clean_mac = normalize_mac(device_mac, reject_zero=True)
+        if not clean_mac:
+            raise UniFiError("Invalid device MAC")
+        self._request("POST", "cmd/devmgr", {"cmd": "restart", "mac": clean_mac})
         return True
 
     def set_device_led(self, device_id: str, mode: str) -> bool:
+        clean_id = validate_safe_id(device_id)
+        if not clean_id:
+            raise UniFiError("Invalid device_id")
         if mode not in ("on", "off", "default"):
             raise ValueError("LED mode must be 'on', 'off', or 'default'")
-        self._request("PUT", f"rest/device/{device_id}", {"led_override": mode})
+        self._request("PUT", f"rest/device/{clean_id}", {"led_override": mode})
         return True
 
     def power_cycle_poe_port(self, switch_mac: str, port_idx: int) -> bool:
+        clean_mac = normalize_mac(switch_mac, reject_zero=True)
+        if not clean_mac:
+            raise UniFiError("Invalid switch MAC")
         self._request(
             "POST",
             "cmd/devmgr",
-            {"cmd": "power-cycle", "mac": switch_mac.lower(), "port_idx": int(port_idx)},
+            {"cmd": "power-cycle", "mac": clean_mac, "port_idx": int(port_idx)},
         )
         return True
