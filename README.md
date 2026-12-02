@@ -15,7 +15,7 @@ Telegram Bot and static Telegram Mini App (`webapp/`) for managing and monitorin
 ## Mini App Tabs
 
 1. **🏠 Пульт (`home`)** *(Whitelisted `user` & `admin`)*
-   - **Питание дома (АВР)** ([`ats_client.py`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/ats_client.py)): TOMZN WiFi ATS (`Source A = DTEK` / `Source B = Управ. компания`), 3-phase voltage/current/power monitoring, and admin Telegram transition alerts.
+   - **Питание дома (АВР)** ([`ats_client.py`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/ats_client.py)): TOMZN WiFi ATS (`Source A = DTEK` / `Source B = Управ. компания`), 3-phase voltage/current/power monitoring, and short admin Telegram transition alerts (mode, reason, previous mode duration; no per-phase stats). Alerts can additionally be sent by a different bot to any chat/topic via `ats.notify` (`bot_token`, `chat_id`, optional `thread_id`; or `ATS_NOTIFY_BOT_TOKEN`, `ATS_NOTIFY_CHAT_ID`, `ATS_NOTIFY_THREAD_ID` in `.env`).
    - **EcoFlow Delta2** ([`ecoflow_client.py`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/ecoflow_client.py)): Battery SoC (main + extra battery), input/output watts, remaining time, and low-battery alerts via `go-ecoflow-exporter`.
    - **Гостевой Wi-Fi**: Unified status and toggles across OpenWrt guest interfaces (`wifinet5`, `wifinet6`) and UniFi Guest WLANs.
    - **AdGuard Home** ([`adguard_client.py`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/adguard_client.py)): DNS filtering status, pause timer (`10m`, `30m`, `60m`), and query statistics.
@@ -26,7 +26,7 @@ Telegram Bot and static Telegram Mini App (`webapp/`) for managing and monitorin
    - **UniFi Controller** ([`unifi_client.py`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/unifi_client.py)): WLAN enable/disable toggles, AP/switch monitoring, status LED toggle, AP reboot, and PoE port power-cycling.
 
 3. **⚡ ДТЕК (`dtek`)** *(Admin only, opt-in via `dtek.enabled: true`)*
-   - **SQLite WAL Analytics** ([`dtek_client.py`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/dtek_client.py)): Read-only stats for users, DAU/WAU, top commands/button clicks, popular queues, scraper cache status, and recent users.
+   - **SQLite WAL Analytics** ([`dtek_client.py`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/dtek_client.py)): Read-only stats for users, DAU/WAU, top commands/button clicks, popular queues, scraper cache status, and recent users (with `thread_id` when the `users` table has one).
 
 4. **🔐 Доступ (`admin`)** *(Admin only)*
    - View your Telegram ID and manage authorized users in `whitelisted_users.txt` ([`auth.py`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/auth.py)).
