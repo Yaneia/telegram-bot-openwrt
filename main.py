@@ -1250,7 +1250,7 @@ def build_bot_application(runtime: BotRuntime):
         old_label = code_labels.get(old_code or "", old_code or "—")
 
         text = (
-            f"{runtime.ats.format_chat_message(raw, include_ip=True)}\n\n"
+            f"{runtime.ats.format_transition_message(raw)}\n\n"
             f"⏱ Предыдущий режим ({old_label}) длился: {dur_str}"
         )
         for admin_id in sorted(runtime.admin_user_ids):

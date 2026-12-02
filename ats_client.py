@@ -825,6 +825,16 @@ class AtsClient:
             snap["ats_ip"] = ats_info.get("ip")
         return snap
 
+    def format_transition_message(self, raw: Dict[str, Any]) -> str:
+        """Короткое уведомление о смене режима: заголовок и причина."""
+        src = raw.get("active_source")
+        header = {
+            "A": "🟢 Питание: Source A (DTEK)",
+            "B": "🟡 Питание: Source B (Управ. компания)",
+            "NONE": "🔴 Питание: НЕТ СВЯЗИ / ОБА ВВОДА ОБЕСТОЧЕНЫ",
+        }.get(src, f"⚡ Питание: {src}")
+        return f"{header}\nℹ️ {raw.get('reason', '')}"
+
     def format_chat_message(self, raw: Optional[Dict[str, Any]] = None, include_ip: bool = True) -> str:
         if raw is None:
             raw = self.poll_sync(force=True)
