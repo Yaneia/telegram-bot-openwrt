@@ -13,6 +13,11 @@ export function renderAdmin() {
 
   const listEl = $("admin-users-list");
   if (state.adminUsers === null) {
+    if (state.adminUsersSyncFailed) {
+      $("users-count-badge").textContent = "—";
+      listEl.innerHTML = `<div class="item-meta">⚠️ Список не догружен (нет ответа от роутера). Нажмите 🔄 сверху для повтора.</div>`;
+      return;
+    }
     $("users-count-badge").textContent = "…";
     listEl.innerHTML = `<div class="item-meta">⏳ Загрузка белого списка...</div>`;
     return;

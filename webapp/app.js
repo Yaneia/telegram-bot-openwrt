@@ -70,7 +70,10 @@ function applySnapshotToState(snap, opts = {}) {
     }
   }
   if (snap.dtek !== undefined) state.dtek = snap.dtek;
-  if (snap.admin_users !== undefined) state.adminUsers = snap.admin_users || [];
+  if (snap.admin_users !== undefined) {
+    state.adminUsers = snap.admin_users || [];
+    state.adminUsersSyncFailed = false;
+  }
 
   // Unlock full bottom tab navigation once complete snapshot arrives via RPC
   if (state.user && state.user.is_admin && snap.routers !== undefined) {
@@ -372,6 +375,7 @@ async function bootstrap() {
       state.unifi = snapshot.unifi || null;
       state.dtek = snapshot.dtek || null;
       state.adminUsers = snapshot.admin_users !== undefined ? snapshot.admin_users : null;
+      state.adminUsersSyncFailed = false;
       applyUserRoleAndBoot(initialTab);
 
       // Automatically sync full live state in background via RPC
@@ -380,7 +384,7 @@ async function bootstrap() {
           if (!ok) {
             let changed = false;
             if (state.adminUsers === null) {
-              state.adminUsers = [];
+              state.adminUsersSyncFailed = true;
               changed = true;
             }
             if (state.unifi && state.unifi.configured && state.unifi.devices === undefined) {
@@ -393,7 +397,7 @@ async function bootstrap() {
           }
         });
       } else if (state.adminUsers === null) {
-        state.adminUsers = [];
+        state.adminUsersSyncFailed = true;
         renderActiveTab();
       }
       return;

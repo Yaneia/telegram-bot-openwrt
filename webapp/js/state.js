@@ -21,6 +21,7 @@ export const state = {
   unifi: null,
   dtek: null,
   adminUsers: [],
+  adminUsersSyncFailed: false,
 };
 
 export const APP_META = {
