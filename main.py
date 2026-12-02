@@ -441,6 +441,7 @@ def format_webapp_url(static_url: str, app_name: str, state_token: str) -> str:
 
 def build_bot_application(runtime: BotRuntime):
     from telegram import (
+        Bot,
         Update,
         InlineKeyboardButton,
         InlineKeyboardMarkup,
@@ -1258,6 +1259,18 @@ def build_bot_application(runtime: BotRuntime):
                 await application.bot.send_message(chat_id=admin_id, text=text)
             except Exception as exc:
                 log.warning("Не удалось отправить уведомление АВР админу %s: %s", admin_id, exc)
+
+        cfg = runtime.ats.cfg
+        if cfg.notify_bot_token and cfg.notify_chat_id:
+            try:
+                async with Bot(token=cfg.notify_bot_token) as ext_bot:
+                    await ext_bot.send_message(
+                        chat_id=cfg.notify_chat_id,
+                        text=text,
+                        message_thread_id=cfg.notify_thread_id,
+                    )
+            except Exception as exc:
+                log.warning("Не удалось отправить уведомление АВР в чат %s: %s", cfg.notify_chat_id, exc)
 
     async def _notify_admins_ecoflow_low(application: Application, data: Dict[str, Any]) -> None:
         text = "⚠️ Низкий заряд батареи!\n\n" + runtime.ecoflow.format_chat_message(data)

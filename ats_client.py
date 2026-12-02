@@ -401,6 +401,9 @@ class AtsConfig:
     enforce_source_a: bool = True
     poll_interval_sec: float = 15.0
     notify_admins: bool = True
+    notify_bot_token: str = ""
+    notify_chat_id: str = ""
+    notify_thread_id: Optional[int] = None
     witnesses: List[WitnessDeviceSpec] = field(default_factory=list)
 
 
@@ -451,6 +454,15 @@ def build_ats_config_from_settings_or_env(raw_cfg: Optional[Dict[str, Any]], bas
     enforce_a = bool(cfg_dict.get("enforce_source_a", True))
     poll_interval = max(5.0, float(cfg_dict.get("poll_interval_sec", 15.0)))
     notify_admins = bool(cfg_dict.get("notify_admins", True))
+
+    notify_cfg = cfg_dict.get("notify") if isinstance(cfg_dict.get("notify"), dict) else {}
+    notify_bot_token = str(notify_cfg.get("bot_token") or env_map.get("ATS_NOTIFY_BOT_TOKEN") or "").strip()
+    notify_chat_id = str(notify_cfg.get("chat_id") or env_map.get("ATS_NOTIFY_CHAT_ID") or "").strip()
+    thread_raw = notify_cfg.get("thread_id") or env_map.get("ATS_NOTIFY_THREAD_ID")
+    try:
+        notify_thread_id = int(thread_raw) if thread_raw not in (None, "") else None
+    except (TypeError, ValueError):
+        notify_thread_id = None
 
     witnesses: List[WitnessDeviceSpec] = []
     raw_witnesses = cfg_dict.get("witnesses")
@@ -503,6 +515,9 @@ def build_ats_config_from_settings_or_env(raw_cfg: Optional[Dict[str, Any]], bas
         enforce_source_a=enforce_a,
         poll_interval_sec=poll_interval,
         notify_admins=notify_admins,
+        notify_bot_token=notify_bot_token,
+        notify_chat_id=notify_chat_id,
+        notify_thread_id=notify_thread_id,
         witnesses=witnesses,
     )
 
