@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, Optional
@@ -11,7 +12,7 @@ from typing import Any, Callable, Dict, Optional
 from adguard_client import AdGuardClient
 from ats_client import AtsClient
 from auth import AccessManager
-from codec_utils import b64url_decode, b64url_encode
+from codec_utils import b64url_decode, b64url_encode, parse_int
 from control_plane import ControlPlane
 from dtek_client import DtekClient
 from ecoflow_client import EcoflowClient
@@ -42,29 +43,68 @@ def decode_state_token(token: str) -> Dict[str, Any]:
     raise ValueError("Unsupported state token prefix")
 
 
-def sign_action_token(action_payload: Dict[str, Any], bot_token: str) -> str:
-    """Create a short HMAC-signed token for /start deep-link fallback."""
+def sign_action_token(
+    action_payload: Dict[str, Any],
+    bot_token: str,
+    user_id: Optional[int] = None,
+) -> str:
+    """Create a domain-separated 128-bit HMAC-signed single-use token for /start act_ deep-links."""
+    if not bot_token:
+        raise ValueError("bot_token is required")
     data = dict(action_payload)
     data["ts"] = int(time.time())
+    data["n"] = os.urandom(6).hex()
+    if user_id is not None:
+        uid = parse_int(user_id, min_val=1)
+        if uid is None:
+            raise ValueError("user_id must be a positive integer")
+        data["uid"] = uid
     raw = json.dumps(data, separators=(",", ":"), sort_keys=True).encode("utf-8")
     b64 = b64url_encode(raw)
-    sig = hmac.new(bot_token.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()[:16]
+    sig = hmac.new(
+        bot_token.encode("utf-8"),
+        b"tma-action-v2:" + b64.encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
     return f"{b64}.{sig}"
 
 
-def verify_action_token(token: str, bot_token: str, max_age_sec: int = 3600) -> Optional[Dict[str, Any]]:
-    """Verify HMAC-signed action token from /start deep-link."""
-    if "." not in token:
+def verify_action_token(
+    token: str,
+    bot_token: str,
+    max_age_sec: int = 300,
+    expected_user_id: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """Verify 128-bit HMAC-signed action token, anti-future-skew timestamp, and optional user_id binding."""
+    if not token or not bot_token or "." not in token:
         return None
     b64, sig = token.rsplit(".", 1)
-    expected = hmac.new(bot_token.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()[:16]
-    if not hmac.compare_digest(sig, expected):
+    if not b64 or len(sig) != 32:
+        return None
+    expected = hmac.new(
+        bot_token.encode("utf-8"),
+        b"tma-action-v2:" + b64.encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+    if not hmac.compare_digest(sig.lower(), expected):
         return None
     try:
         data = json.loads(b64url_decode(b64).decode("utf-8"))
-        ts = int(data.get("ts") or 0)
-        if max_age_sec > 0 and abs(time.time() - ts) > max_age_sec:
+        if not isinstance(data, dict):
             return None
+        ts = parse_int(data.get("ts"), min_val=1)
+        if ts is None:
+            return None
+        now = time.time()
+        if ts > now + 30:
+            return None
+        if max_age_sec > 0 and (now - ts) > max_age_sec:
+            return None
+        if expected_user_id is not None:
+            exp_uid = parse_int(expected_user_id, min_val=1)
+            tok_uid = parse_int(data.get("uid"), min_val=1)
+            if exp_uid is None or tok_uid != exp_uid:
+                return None
         return data
     except Exception:
         return None

@@ -24,7 +24,7 @@ from dtek_client import DtekClient, DtekConfig
 from ecoflow_client import EcoflowClient, EcoflowConfig
 from openwrt_client import OpenWrtClient, OpenWrtError, RouterConfig
 from rpc_bridge import decrypt_user_rpc_request, derive_user_rpc_key, encrypt_user_rpc_request
-from state_codec import decode_state_token
+from state_codec import decode_state_token, sign_action_token
 from unifi_client import UniFiClient, UniFiConfig, UniFiError
 from webapp_server import WebAppServer
 
@@ -465,6 +465,32 @@ class TestControlPlaneWebAppAndRuntime(unittest.IsolatedAsyncioTestCase):
             res = await self.cp.execute_command(1001, bad_payload)
             self.assertFalse(res["ok"])
             self.assertEqual(res["status_code"], 400)
+
+    async def test_sec03_signed_action_token_replay_and_user_binding(self):
+        bot_token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
+        rt = bot_main.create_runtime(
+            settings_path=os.path.join(os.path.dirname(__file__), "nonexistent_settings.yaml"),
+            whitelist_path=self.tf.name,
+            settings_data={
+                "bot_token": bot_token,
+                "admin_user_ids": [1001],
+                "routers": {"davinci": {"ip": "10.0.0.1", "password": "pw"}},
+            },
+        )
+        try:
+            tok_user = sign_action_token({"action": "wifi_toggle", "mode": "off"}, bot_token, user_id=1001)
+            # Wrong user_id rejected without consuming valid user's nonce
+            self.assertIsNone(rt.consume_signed_action_token(tok_user, user_id=2002))
+            # Token missing uid is rejected when expected_user_id is enforced
+            tok_no_uid = sign_action_token({"action": "wifi_toggle", "mode": "off"}, bot_token)
+            self.assertIsNone(rt.consume_signed_action_token(tok_no_uid, user_id=1001))
+            # First valid consumption succeeds; second (replay) fails
+            consumed = rt.consume_signed_action_token(tok_user, user_id=1001)
+            self.assertIsNotNone(consumed)
+            self.assertEqual(consumed["action"], "wifi_toggle")
+            self.assertIsNone(rt.consume_signed_action_token(tok_user, user_id=1001))
+        finally:
+            await rt.shutdown()
 
 
 if __name__ == "__main__":

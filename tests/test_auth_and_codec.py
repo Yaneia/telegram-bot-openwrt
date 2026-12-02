@@ -90,11 +90,26 @@ class TestUtilsAuthAndCodec(unittest.TestCase):
 
     def test_action_token_roundtrip(self):
         bot_token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
-        tok = sign_action_token({"action": "wifi_toggle", "mode": "off"}, bot_token)
-        data = verify_action_token(tok, bot_token)
+        tok = sign_action_token({"action": "wifi_toggle", "mode": "off"}, bot_token, user_id=1001)
+        data = verify_action_token(tok, bot_token, expected_user_id=1001)
         self.assertIsNotNone(data)
         self.assertEqual(data["action"], "wifi_toggle")
-        self.assertIsNone(verify_action_token(tok + "tamper", bot_token))
+        self.assertEqual(data["uid"], 1001)
+        self.assertIsNone(verify_action_token(tok, bot_token, expected_user_id=2002))
+        self.assertIsNone(verify_action_token(tok + "tamper", bot_token, expected_user_id=1001))
+
+        # Reject legacy 16-hex unsigned/unscoped or future-skewed / expired tokens
+        legacy_b64 = b64url_encode(json.dumps({"action": "router_reboot", "ts": int(time.time())}).encode("utf-8"))
+        legacy_sig = hmac.new(bot_token.encode("utf-8"), legacy_b64.encode("ascii"), hashlib.sha256).hexdigest()[:16]
+        self.assertIsNone(verify_action_token(f"{legacy_b64}.{legacy_sig}", bot_token))
+
+        future_b64 = b64url_encode(json.dumps({"action": "wifi_toggle", "uid": 1001, "ts": int(time.time()) + 120}).encode("utf-8"))
+        future_sig = hmac.new(bot_token.encode("utf-8"), b"tma-action-v2:" + future_b64.encode("ascii"), hashlib.sha256).hexdigest()[:32]
+        self.assertIsNone(verify_action_token(f"{future_b64}.{future_sig}", bot_token, expected_user_id=1001))
+
+        old_b64 = b64url_encode(json.dumps({"action": "wifi_toggle", "uid": 1001, "ts": int(time.time()) - 400}).encode("utf-8"))
+        old_sig = hmac.new(bot_token.encode("utf-8"), b"tma-action-v2:" + old_b64.encode("ascii"), hashlib.sha256).hexdigest()[:32]
+        self.assertIsNone(verify_action_token(f"{old_b64}.{old_sig}", bot_token, max_age_sec=300, expected_user_id=1001))
 
     def test_combined_budget_preserves_dtek_and_does_not_mutate(self):
         snap = {

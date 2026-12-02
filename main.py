@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 import argparse
 import asyncio
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import logging
 import os
+import threading
+import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 import yaml
 
@@ -14,13 +17,13 @@ from wakeonlan import send_magic_packet
 from adguard_client import AdGuardClient, AdGuardConfig, AdGuardError
 from ats_client import AtsClient, build_ats_config_from_settings_or_env
 from auth import AccessManager, verify_telegram_init_data
-from codec_utils import audit_log, b64url_decode, parse_int
+from codec_utils import audit_log, parse_int
 from control_plane import ControlPlane
 from dtek_client import DtekClient, DtekConfig
 from ecoflow_client import EcoflowClient, build_ecoflow_config
 from openwrt_client import OpenWrtClient, RouterConfig, OpenWrtError
 from rpc_bridge import ServerlessRpcBridge, derive_rpc_credentials
-from state_codec import encode_combined_snapshot_with_budget
+from state_codec import encode_combined_snapshot_with_budget, verify_action_token
 from unifi_client import UniFiClient, UniFiConfig
 from webapp_server import WebAppServer
 
@@ -89,6 +92,35 @@ class BotRuntime:
     control_plane: ControlPlane
     webapp_server: WebAppServer
     rpc_bridge: Optional[ServerlessRpcBridge] = None
+    _seen_action_tokens: OrderedDict = field(default_factory=OrderedDict, repr=False)
+    _action_token_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def consume_signed_action_token(
+        self, raw_token: str, user_id: int, max_age_sec: int = 300
+    ) -> Optional[Dict[str, Any]]:
+        """Verify HMAC-signed deep-link action token and enforce single-use replay protection."""
+        data = verify_action_token(
+            raw_token,
+            self.bot_token,
+            max_age_sec=max_age_sec,
+            expected_user_id=user_id,
+        )
+        if data is None:
+            return None
+        now = time.time()
+        with self._action_token_lock:
+            stale_keys = [
+                k for k, seen_ts in self._seen_action_tokens.items()
+                if now - seen_ts > max_age_sec + 60
+            ]
+            for k in stale_keys:
+                self._seen_action_tokens.pop(k, None)
+            if raw_token in self._seen_action_tokens:
+                return None
+            self._seen_action_tokens[raw_token] = now
+            while len(self._seen_action_tokens) > 512:
+                self._seen_action_tokens.popitem(last=False)
+        return data
 
     def get_user_rpc_creds(self, user_id: int) -> Optional[Dict[str, Any]]:
         if not self.rpc_bridge_enabled or not self.access_manager.is_authorized(user_id):
@@ -557,15 +589,47 @@ def build_bot_application(runtime: BotRuntime):
         user = update.effective_user
         bot_username = context.bot.username or ""
 
-        if context.args and context.args[0].startswith("cmd_"):
-            b64_part = context.args[0][4:]
-            try:
-                payload = json.loads(b64url_decode(b64_part).decode("utf-8"))
+        if context.args:
+            start_arg = context.args[0]
+            if start_arg.startswith("cmd_"):
+                audit_log(
+                    user.id,
+                    runtime.access_manager.get_role(user.id),
+                    "deeplink",
+                    "unsigned_cmd",
+                    "-",
+                    "denied",
+                )
+                await safe_reply_with_keyboard(
+                    update.message,
+                    "⛔ Неподписанные deep-link команды отключены в целях безопасности.",
+                    user,
+                    bot_username,
+                )
+                return
+            if start_arg.startswith("act_"):
+                payload = runtime.consume_signed_action_token(
+                    start_arg[4:], user_id=user.id, max_age_sec=300
+                )
+                if not payload:
+                    audit_log(
+                        user.id,
+                        runtime.access_manager.get_role(user.id),
+                        "deeplink",
+                        "signed_act",
+                        "-",
+                        "denied",
+                    )
+                    await safe_reply_with_keyboard(
+                        update.message,
+                        "⛔ Ссылка команды недействительна, устарела или уже была использована.",
+                        user,
+                        bot_username,
+                    )
+                    return
                 result_msg = await runtime.execute_miniapp_command(user.id, payload)
                 await safe_reply_with_keyboard(update.message, result_msg, user, bot_username)
                 return
-            except Exception as e:
-                log.warning("Failed to parse deep-link cmd: %s", e)
 
         tokens = None
         if runtime.webapp_static_url.startswith("https://"):

@@ -4,7 +4,6 @@ import {
   decodeRpcReplyPacket,
   encryptLegacyRpcPacket,
   encryptRpcPacket,
-  uint8ArrayToBase64Url,
 } from "./crypto.js";
 
 let rpcSeqCounter = 0;
@@ -248,19 +247,7 @@ export function sendServerlessCommand(cmdPayload) {
     return true;
   }
 
-  if (state.botUsername) {
-    const encoded = uint8ArrayToBase64Url(new TextEncoder().encode(jsonStr));
-    const deepLink = `https://t.me/${state.botUsername}?start=cmd_${encoded}`;
-    if (tg && typeof tg.openTelegramLink === "function") {
-      tg.openTelegramLink(deepLink);
-      if (typeof tg.close === "function") tg.close();
-      return true;
-    }
-    window.location.href = deepLink;
-    return true;
-  }
-
-  showToast("Не удалось отправить команду.");
+  showToast("⚠️ Команды недоступны в этом режиме — откройте пульт кнопкой на нижней клавиатуре");
   return false;
 }
 
