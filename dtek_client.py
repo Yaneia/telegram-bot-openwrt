@@ -510,7 +510,7 @@ class DtekClient:
                             uid = int(ur["user_id"])
                             c_info = user_clicks_map.get(uid, {})
                             recent_users.append({
-                                "user_id": uid,
+                                "user_id": str(uid),
                                 "username": str(ur["username"] or ""),
                                 "first_name": str(ur["first_name"] or ""),
                                 "thread_id": ur["thread_id"] if ur["thread_id"] not in (None, "", 0) else None,
