@@ -23,7 +23,12 @@ from control_plane import ControlPlane
 from dtek_client import DtekClient, DtekConfig
 from ecoflow_client import EcoflowClient, EcoflowConfig
 from openwrt_client import OpenWrtClient, OpenWrtError, RouterConfig
-from rpc_bridge import decrypt_user_rpc_request, derive_user_rpc_key, encrypt_user_rpc_request
+from rpc_bridge import (
+    ServerlessRpcBridge,
+    decrypt_user_rpc_request,
+    derive_user_rpc_key,
+    encrypt_user_rpc_request,
+)
 from state_codec import decode_state_token, sign_action_token
 from unifi_client import UniFiClient, UniFiConfig, UniFiError
 from webapp_server import WebAppServer
@@ -512,6 +517,41 @@ class TestControlPlaneWebAppAndRuntime(unittest.IsolatedAsyncioTestCase):
         tg_pos = html_text.find("telegram-web-app.js")
         self.assertGreater(preinit_pos, -1)
         self.assertGreater(tg_pos, preinit_pos)
+
+    async def test_sec05_tls_verification_and_ca_bundle_propagation(self):
+        ca_path = "/etc/ssl/certs/local-lan-ca.pem"
+        rt = bot_main.create_runtime(
+            settings_path=os.path.join(os.path.dirname(__file__), "nonexistent_settings.yaml"),
+            whitelist_path=self.tf.name,
+            settings_data={
+                "bot_token": "123456:ABC",
+                "admin_user_ids": [1001],
+                "routers": {"r1": {"ip": "10.0.0.1", "password": "pw", "verify_tls": ca_path}},
+                "adguard": {"base_url": "https://10.0.0.1/ag", "verify_tls": ca_path},
+                "unifi": {"base_url": "https://10.0.0.1:11443", "api_key": "k", "verify_tls": ca_path},
+            },
+        )
+        try:
+            self.assertIs(rt.rpc_verify_tls, True)
+            self.assertEqual(rt.router_clients["r1"].cfg.verify_tls, ca_path)
+            self.assertEqual(rt.router_clients["r1"].session.verify, ca_path)
+            self.assertEqual(rt.adguard.cfg.verify_tls, ca_path)
+            self.assertEqual(rt.adguard.session.verify, ca_path)
+            self.assertEqual(rt.unifi.cfg.verify_tls, ca_path)
+            self.assertEqual(rt.unifi.session.verify, ca_path)
+
+            import asyncio
+            bridge = ServerlessRpcBridge(
+                bot_token="123456:ABC",
+                loop=asyncio.get_running_loop(),
+                handle_rpc_async=rt.handle_rpc_request,
+                access_manager=rt.access_manager,
+            )
+            self.assertIs(bridge.verify_tls, True)
+            self.assertIs(bridge._pub_session.verify, True)
+            bridge.stop()
+        finally:
+            await rt.shutdown()
 
 
 if __name__ == "__main__":

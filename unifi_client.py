@@ -2,14 +2,18 @@ import json
 import logging
 import time
 from dataclasses import dataclass
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Optional, Dict, Any, List, Tuple, Union
 
 import requests
-import urllib3
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from codec_utils import normalize_mac, sanitize_hostname, validate_safe_id
+from codec_utils import (
+    normalize_mac,
+    sanitize_hostname,
+    suppress_insecure_tls_warning,
+    validate_safe_id,
+)
 
 log = logging.getLogger("unifi")
 
@@ -25,7 +29,7 @@ class UniFiConfig:
     password: str = ""
     api_key: str = ""               # Optional: UniFi OS Integration API Key (X-API-KEY)
     site: str = "default"
-    verify_tls: bool = False
+    verify_tls: Union[bool, str] = False
     is_unifi_os: Optional[bool] = None  # None = auto-detect (/proxy/network vs classic)
     guest_wlan_names: Optional[List[str]] = None  # Optional list of guest WLAN SSIDs users can toggle
     timeout: Tuple[int, int] = (5, 10)
@@ -46,8 +50,6 @@ class UniFiClient:
         self.base_url = cfg.base_url.rstrip("/")
         self.session = requests.Session()
         self.session.verify = cfg.verify_tls
-        if not cfg.verify_tls:
-            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
         retry = Retry(
             total=2,
@@ -108,12 +110,13 @@ class UniFiClient:
                 "rememberMe": True,
             }
             try:
-                resp = self.session.post(
-                    url,
-                    headers={"Content-Type": "application/json"},
-                    data=json.dumps(payload),
-                    timeout=self.cfg.timeout,
-                )
+                with suppress_insecure_tls_warning(self.cfg.verify_tls):
+                    resp = self.session.post(
+                        url,
+                        headers={"Content-Type": "application/json"},
+                        data=json.dumps(payload),
+                        timeout=self.cfg.timeout,
+                    )
                 if resp.status_code in (200, 204):
                     self._is_unifi_os = is_uos
                     csrf = resp.headers.get("X-CSRF-Token") or resp.headers.get("x-csrf-token")
@@ -151,13 +154,14 @@ class UniFiClient:
         url = self._raw_url(raw_path) if raw_path is not None else self._site_url(subpath)
         label = raw_path or subpath
         try:
-            resp = self.session.request(
-                method=method.upper(),
-                url=url,
-                headers=self._headers(),
-                data=json.dumps(payload) if payload is not None else None,
-                timeout=self.cfg.timeout,
-            )
+            with suppress_insecure_tls_warning(self.cfg.verify_tls):
+                resp = self.session.request(
+                    method=method.upper(),
+                    url=url,
+                    headers=self._headers(),
+                    data=json.dumps(payload) if payload is not None else None,
+                    timeout=self.cfg.timeout,
+                )
             csrf = (
                 resp.headers.get("X-Updated-CSRF-Token")
                 or resp.headers.get("X-CSRF-Token")

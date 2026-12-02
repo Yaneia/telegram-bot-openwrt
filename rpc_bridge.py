@@ -8,16 +8,13 @@ import logging
 import os
 import threading
 import time
-from typing import Dict, Any, Callable, Awaitable, Optional, Tuple
+from typing import Dict, Any, Callable, Awaitable, Optional, Tuple, Union
 
 import requests
-import urllib3
 
 from auth import AccessManager
-from codec_utils import b64url_decode, b64url_encode, parse_int
+from codec_utils import b64url_decode, b64url_encode, parse_int, suppress_insecure_tls_warning
 from state_codec import encode_state_token
-
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 log = logging.getLogger("rpc_bridge")
 
@@ -310,6 +307,7 @@ class ServerlessRpcBridge:
         access_manager: Optional[AccessManager] = None,
         resolve_user_key: Optional[Callable[[int], Optional[str]]] = None,
         relay_base: str = DEFAULT_RELAY_BASE,
+        verify_tls: Union[bool, str] = True,
     ):
         handler = handle_rpc_async or handle_rpc_Async
         if handler is None:
@@ -328,6 +326,7 @@ class ServerlessRpcBridge:
             )
 
         self.relay_base = (relay_base or DEFAULT_RELAY_BASE).rstrip("/")
+        self.verify_tls: Union[bool, str] = verify_tls
         self.req_topic = derive_rpc_topic(bot_token)
         self._resolve_user_key = resolve_user_key or _default_resolve_key
         self.loop = loop
@@ -337,7 +336,7 @@ class ServerlessRpcBridge:
         self._seen_req_ids = set()
         self._pub_lock = threading.Lock()
         self._pub_session = requests.Session()
-        self._pub_session.verify = False
+        self._pub_session.verify = self.verify_tls
         self._listen_session_lock = threading.Lock()
         self._listen_session: Optional[requests.Session] = None
 
@@ -377,13 +376,14 @@ class ServerlessRpcBridge:
             last_exc: Optional[Exception] = None
             for attempt in range(2):
                 try:
-                    resp = self._pub_session.post(
-                        res_url,
-                        data=data_bytes,
-                        headers={"Title": "rpc", "Cache": "yes"},
-                        timeout=(4, 8),
-                        verify=False,
-                    )
+                    with suppress_insecure_tls_warning(self.verify_tls):
+                        resp = self._pub_session.post(
+                            res_url,
+                            data=data_bytes,
+                            headers={"Title": "rpc", "Cache": "yes"},
+                            timeout=(4, 8),
+                            verify=self.verify_tls,
+                        )
                     resp.raise_for_status()
                     return
                 except requests.RequestException as exc:
@@ -393,7 +393,7 @@ class ServerlessRpcBridge:
                     except Exception:
                         pass
                     self._pub_session = requests.Session()
-                    self._pub_session.verify = False
+                    self._pub_session.verify = self.verify_tls
                     if attempt == 0:
                         time.sleep(0.25)
             if last_exc is not None:
@@ -401,7 +401,7 @@ class ServerlessRpcBridge:
 
     def _listen_loop(self) -> None:
         session = requests.Session()
-        session.verify = False
+        session.verify = self.verify_tls
         with self._listen_session_lock:
             self._listen_session = session
         first_connect = True
@@ -410,7 +410,9 @@ class ServerlessRpcBridge:
                 since_param = "10s" if first_connect else "25s"
                 stream_url = f"{self.relay_base}/{self.req_topic}/json?since={since_param}"
                 try:
-                    with session.get(stream_url, stream=True, timeout=(6, 50)) as resp:
+                    with suppress_insecure_tls_warning(self.verify_tls):
+                        cm = session.get(stream_url, stream=True, timeout=(6, 50))
+                    with cm as resp:
                         if resp.status_code != 200:
                             time.sleep(2)
                             continue

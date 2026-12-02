@@ -1,7 +1,9 @@
 import base64
+import contextlib
 import logging
 import re
-from typing import Any, Optional
+import warnings
+from typing import Any, Iterator, Optional, Union
 
 _audit_logger = logging.getLogger("audit")
 
@@ -80,6 +82,36 @@ def parse_int(
     if max_val is not None and num > max_val:
         return None
     return num
+
+
+def parse_verify_tls(val: Any, default: Union[bool, str] = False) -> Union[bool, str]:
+    """Parse TLS verification setting supporting bool, string flags, or CA bundle path."""
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        low = s.lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off", ""):
+            return False
+        return s
+    return bool(val)
+
+
+@contextlib.contextmanager
+def suppress_insecure_tls_warning(verify_tls: Any) -> Iterator[None]:
+    """Scope InsecureRequestWarning suppression strictly to requests with verify_tls=False."""
+    if verify_tls is False:
+        import urllib3
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", urllib3.exceptions.InsecureRequestWarning)
+            yield
+    else:
+        yield
 
 
 def audit_log(

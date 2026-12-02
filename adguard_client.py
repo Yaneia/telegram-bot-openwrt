@@ -1,10 +1,12 @@
 import json
 from dataclasses import dataclass
-from typing import Optional, Dict, Any, Tuple
+from typing import Optional, Dict, Any, Tuple, Union
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+
+from codec_utils import suppress_insecure_tls_warning
 
 
 class AdGuardError(Exception):
@@ -16,7 +18,7 @@ class AdGuardConfig:
     base_url: str                   # e.g. "https://10.0.0.1/adguard-home"
     username: str
     password: str
-    verify_tls: bool = False        # matches curl -k
+    verify_tls: Union[bool, str] = False  # False, True, or path to CA bundle
     timeout: Tuple[int, int] = (5, 10)  # (connect, read)
 
 
@@ -49,11 +51,12 @@ class AdGuardClient:
     def get_status(self) -> Dict[str, Any]:
         """Fetch AdGuard Home protection status and basic DNS statistics."""
         try:
-            resp = self.session.get(
-                self._url("/control/status"),
-                auth=(self.cfg.username, self.cfg.password),
-                timeout=self.cfg.timeout,
-            )
+            with suppress_insecure_tls_warning(self.cfg.verify_tls):
+                resp = self.session.get(
+                    self._url("/control/status"),
+                    auth=(self.cfg.username, self.cfg.password),
+                    timeout=self.cfg.timeout,
+                )
             resp.raise_for_status()
             status_data = resp.json() if resp.text else {}
         except Exception as e:
@@ -61,11 +64,12 @@ class AdGuardClient:
 
         stats_summary: Dict[str, Any] = {}
         try:
-            stats_resp = self.session.get(
-                self._url("/control/stats"),
-                auth=(self.cfg.username, self.cfg.password),
-                timeout=self.cfg.timeout,
-            )
+            with suppress_insecure_tls_warning(self.cfg.verify_tls):
+                stats_resp = self.session.get(
+                    self._url("/control/stats"),
+                    auth=(self.cfg.username, self.cfg.password),
+                    timeout=self.cfg.timeout,
+                )
             if stats_resp.ok and stats_resp.text:
                 raw_stats = stats_resp.json()
                 total_q = int(raw_stats.get("num_dns_queries") or 0)
@@ -95,13 +99,14 @@ class AdGuardClient:
             payload["duration"] = int(duration_ms)
 
         try:
-            resp = self.session.post(
-                self._url("/control/protection"),
-                auth=(self.cfg.username, self.cfg.password),
-                headers={"Content-Type": "application/json"},
-                data=json.dumps(payload),
-                timeout=self.cfg.timeout,
-            )
+            with suppress_insecure_tls_warning(self.cfg.verify_tls):
+                resp = self.session.post(
+                    self._url("/control/protection"),
+                    auth=(self.cfg.username, self.cfg.password),
+                    headers={"Content-Type": "application/json"},
+                    data=json.dumps(payload),
+                    timeout=self.cfg.timeout,
+                )
             resp.raise_for_status()
 
             ctype = (resp.headers.get("Content-Type") or "").lower()

@@ -18,14 +18,14 @@ routers:
     ip: "192.168.1.1"
     username: "root"
     password: ""                              # required
-    verify_tls: false
+    verify_tls: false                         # false, true, or "/etc/ssl/certs/local-ca.crt"
     guest_network_device: "wifinet5, wifinet6"
 
 adguard:
   base_url: "https://192.168.1.1/adguard-home"
   username: ""
   password: ""
-  verify_tls: false                           
+  verify_tls: false                           # false, true, or "/etc/ssl/certs/local-ca.crt"
   default_duration_ms: 600000                 # 10 minutes
   timeout:
     connect: 5
@@ -38,7 +38,7 @@ unifi:
   username: ""                                # Or local admin username (if not using api_key)
   password: ""                                # Or local admin password
   site: "default"
-  verify_tls: false
+  verify_tls: false                           # false, true, or "/etc/ssl/certs/local-ca.crt"
   guest_wlan_names: []                        # Optional: e.g. ["Guest_WiFi"] so regular users can toggle it in Home app
 
 # Optional: DTEK Outage Bot (telegram_bot_dtek) SQLite analytics on the same router

@@ -7,9 +7,8 @@ from typing import Optional, Dict, Any, Union, List
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-import urllib3
 
-from codec_utils import normalize_mac, sanitize_hostname
+from codec_utils import normalize_mac, sanitize_hostname, suppress_insecure_tls_warning
 
 
 class OpenWrtError(Exception):
@@ -31,7 +30,7 @@ class RouterConfig:
     ip: str
     username: str = "root"
     password: str = ""
-    verify_tls: bool = False  # set to CA file path if you have one, else False
+    verify_tls: Union[bool, str] = False  # False, True, or path to CA bundle
     # Supports a single string, a comma-separated string, or a list of devices
     guest_network_device: Optional[Union[str, List[str]]] = None
 
@@ -48,9 +47,6 @@ class OpenWrtClient:
         self.base = f"https://{cfg.ip}/cgi-bin/luci/rpc"
         self.session = requests.Session()
         self.session.verify = cfg.verify_tls
-        if not cfg.verify_tls:
-            # Quiet the InsecureRequestWarning spam when TLS verification is off.
-            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
         # Retry connect-level failures only; never auto-retry mutating LuCI POST calls on HTTP 5xx
         retry = Retry(
@@ -90,12 +86,13 @@ class OpenWrtClient:
     def authenticate(self) -> None:
         payload = {"id": 1, "method": "login", "params": [self.cfg.username, self.cfg.password]}
         try:
-            resp = self.session.post(
-                self._url("auth"),
-                headers={"Content-Type": "application/json"},
-                data=json.dumps(payload),
-                timeout=self._timeout,
-            )
+            with suppress_insecure_tls_warning(self.cfg.verify_tls):
+                resp = self.session.post(
+                    self._url("auth"),
+                    headers={"Content-Type": "application/json"},
+                    data=json.dumps(payload),
+                    timeout=self._timeout,
+                )
         except requests.RequestException as e:
             raise OpenWrtError(f"Auth network error to {self.cfg.ip}: {e}") from e
 
@@ -128,12 +125,13 @@ class OpenWrtClient:
         """
         payload = {"id": 1, "method": method, "params": params}
         try:
-            resp = self.session.post(
-                self._url(endpoint),
-                headers={"Content-Type": "application/json", **self._auth_header()},
-                data=json.dumps(payload),
-                timeout=self._timeout,
-            )
+            with suppress_insecure_tls_warning(self.cfg.verify_tls):
+                resp = self.session.post(
+                    self._url(endpoint),
+                    headers={"Content-Type": "application/json", **self._auth_header()},
+                    data=json.dumps(payload),
+                    timeout=self._timeout,
+                )
             if resp.status_code == 403 and not _retried:
                 self._token = None  # force re-auth
                 return self._call(endpoint, method, params, _retried=True)

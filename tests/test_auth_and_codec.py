@@ -18,6 +18,7 @@ from codec_utils import (
     b64url_encode,
     normalize_mac,
     parse_int,
+    parse_verify_tls,
     sanitize_hostname,
     validate_safe_id,
 )
@@ -64,6 +65,12 @@ class TestUtilsAuthAndCodec(unittest.TestCase):
         self.assertIsNone(validate_safe_id("id;rm -rf /"))
         self.assertEqual(sanitize_hostname("My-PC'; $(reboot) `id`"), "My-PC reboot id")
         self.assertEqual(sanitize_hostname("a" * 100), "a" * 64)
+
+        self.assertIs(parse_verify_tls(None, default=True), True)
+        self.assertIs(parse_verify_tls(False), False)
+        self.assertIs(parse_verify_tls("true"), True)
+        self.assertIs(parse_verify_tls("0"), False)
+        self.assertEqual(parse_verify_tls("/etc/ssl/certs/local-ca.pem"), "/etc/ssl/certs/local-ca.pem")
 
     def test_init_data_and_access_manager(self):
         bot_token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"

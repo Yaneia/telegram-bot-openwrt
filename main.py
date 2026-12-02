@@ -9,7 +9,7 @@ import logging
 import os
 import threading
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import yaml
 
 from wakeonlan import send_magic_packet
@@ -17,7 +17,7 @@ from wakeonlan import send_magic_packet
 from adguard_client import AdGuardClient, AdGuardConfig, AdGuardError
 from ats_client import AtsClient, build_ats_config_from_settings_or_env
 from auth import AccessManager, verify_telegram_init_data
-from codec_utils import audit_log, parse_int
+from codec_utils import audit_log, parse_int, parse_verify_tls
 from control_plane import ControlPlane
 from dtek_client import DtekClient, DtekConfig
 from ecoflow_client import EcoflowClient, build_ecoflow_config
@@ -91,6 +91,7 @@ class BotRuntime:
     executor: ThreadPoolExecutor
     control_plane: ControlPlane
     webapp_server: WebAppServer
+    rpc_verify_tls: Union[bool, str] = True
     rpc_bridge: Optional[ServerlessRpcBridge] = None
     _seen_action_tokens: OrderedDict = field(default_factory=OrderedDict, repr=False)
     _action_token_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -267,7 +268,7 @@ def create_runtime(
                 base_url=adguard_cfg["base_url"],
                 username=adguard_cfg.get("username", ""),
                 password=adguard_cfg.get("password", ""),
-                verify_tls=bool(adguard_cfg.get("verify_tls", False)),
+                verify_tls=parse_verify_tls(adguard_cfg.get("verify_tls"), default=False),
                 timeout=(int(timeout_cfg.get("connect", 5)), int(timeout_cfg.get("read", 10))),
             )
         )
@@ -287,7 +288,7 @@ def create_runtime(
                 password=str(unifi_cfg.get("password") or ""),
                 api_key=str(unifi_cfg.get("api_key") or ""),
                 site=str(unifi_cfg.get("site") or "default"),
-                verify_tls=bool(unifi_cfg.get("verify_tls", False)),
+                verify_tls=parse_verify_tls(unifi_cfg.get("verify_tls"), default=False),
                 is_unifi_os=unifi_cfg.get("is_unifi_os"),
                 guest_wlan_names=guest_wlans,
             )
@@ -343,6 +344,7 @@ def create_runtime(
         webapp_cfg.get("chat_menu_enabled", settings.get("chat_menu_enabled", False))
     )
     rpc_bridge_enabled = bool(webapp_cfg.get("rpc_bridge", True))
+    rpc_verify_tls = parse_verify_tls(webapp_cfg.get("rpc_verify_tls"), default=True)
 
     def _rpc_creds_for_user(uid: int) -> Optional[Dict[str, Any]]:
         if not rpc_bridge_enabled or not access_manager.is_authorized(uid):
@@ -359,7 +361,7 @@ def create_runtime(
                 ip=rcfg["ip"],
                 username=rcfg.get("username", "root"),
                 password=rcfg["password"],
-                verify_tls=rcfg.get("verify_tls", False),
+                verify_tls=parse_verify_tls(rcfg.get("verify_tls"), default=False),
                 guest_network_device=rcfg.get("guest_network_device"),
             )
         )
@@ -425,6 +427,7 @@ def create_runtime(
         executor=executor,
         control_plane=control_plane,
         webapp_server=webapp_server,
+        rpc_verify_tls=rpc_verify_tls,
     )
 
 
@@ -1277,6 +1280,7 @@ def build_bot_application(runtime: BotRuntime):
                 loop=asyncio.get_running_loop(),
                 handle_rpc_async=runtime.handle_rpc_request,
                 access_manager=runtime.access_manager,
+                verify_tls=runtime.rpc_verify_tls,
             )
             runtime.rpc_bridge.start()
         if runtime.ats is not None and runtime.ats.cfg.enabled:
