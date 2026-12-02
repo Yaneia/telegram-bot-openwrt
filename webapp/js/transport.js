@@ -2,6 +2,7 @@ import { $, haptic, showToast, state, tg } from "./state.js";
 import {
   bytesToHex,
   decodeRpcReplyPacket,
+  encryptLegacyRpcPacket,
   encryptRpcPacket,
   uint8ArrayToBase64Url,
 } from "./crypto.js";
@@ -119,12 +120,7 @@ export async function executeRpcCommand(cmdPayload, options = {}) {
   }
   const silent = Boolean(options.silent);
   const rpcUid = Number((state.rpc && state.rpc.uid) || 0);
-  if (!rpcUid || String(state.rpc.key || "").length < 64) {
-    if (!silent) {
-      showToast("🔑 Ключ пульта обновлён — нажмите «🔄 Обновить пульт» в чате бота");
-    }
-    return false;
-  }
+  const isV2Auth = Boolean(rpcUid > 0 && String(state.rpc.key || "").length >= 64);
 
   const mySeq = ++rpcSeqCounter;
   if (!silent || (cmdPayload && cmdPayload.action !== "get_state")) {
@@ -146,22 +142,30 @@ export async function executeRpcCommand(cmdPayload, options = {}) {
     const relayBase = (state.rpc.relay || "https://ntfy.sh").replace(/\/+$/, "");
     const resTopic = `owrt_r_${reqId}`;
 
-    const fullReq = Object.assign({}, cmdPayload, {
-      v: 2,
-      req_id: reqId,
-      ts: Math.floor(Date.now() / 1000),
-      first_name: state.user ? state.user.first_name || "" : "",
-      username: state.user ? state.user.username || "" : "",
-      init_data: tg && tg.initData ? String(tg.initData) : "",
-    });
+    const fullReq = isV2Auth
+      ? Object.assign({}, cmdPayload, {
+          v: 2,
+          req_id: reqId,
+          ts: Math.floor(Date.now() / 1000),
+          first_name: state.user ? state.user.first_name || "" : "",
+          username: state.user ? state.user.username || "" : "",
+          init_data: tg && tg.initData ? String(tg.initData) : "",
+        })
+      : Object.assign({}, cmdPayload, {
+          v: 2,
+          req_id: reqId,
+          ts: Math.floor(Date.now() / 1000),
+          user_id: state.user ? state.user.user_id : 0,
+          first_name: state.user ? state.user.first_name || "" : "",
+          username: state.user ? state.user.username || "" : "",
+        });
 
-    const encryptedReq = await encryptRpcPacket(
-      JSON.stringify(fullReq),
-      state.rpc.key,
-      rpcUid
-    );
+    const encryptedReq = isV2Auth
+      ? await encryptRpcPacket(JSON.stringify(fullReq), state.rpc.key, rpcUid)
+      : await encryptLegacyRpcPacket(JSON.stringify(fullReq), state.rpc.key);
 
-    const replyPromise = waitForRpcReply(relayBase, resTopic, 18000, abortRef);
+    const replyTimeoutMs = isV2Auth ? 18000 : 7000;
+    const replyPromise = waitForRpcReply(relayBase, resTopic, replyTimeoutMs, abortRef);
     replyPromise.catch(() => {});
 
     const postUrl = `${relayBase}/${state.rpc.topic}`;
@@ -213,7 +217,12 @@ export async function executeRpcCommand(cmdPayload, options = {}) {
   } catch (err) {
     if (!silent) {
       haptic("error");
-      showToast(err.message || "Ошибка связи с роутером");
+      const isTimeout = err && String(err.message || "").includes("Превышено время ожидания");
+      showToast(
+        !isV2Auth && isTimeout
+          ? "🔑 Ключ пульта обновлён — нажмите «🔄 Обновить пульт» в чате бота"
+          : err.message || "Ошибка связи с роутером"
+      );
     }
     return false;
   } finally {

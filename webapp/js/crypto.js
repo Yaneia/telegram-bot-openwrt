@@ -163,6 +163,22 @@ export async function xorKeystream(dataBytes, keyStr, nonceStr) {
   return out;
 }
 
+export async function encryptLegacyRpcPacket(innerText, keyStr) {
+  const rand = new Uint8Array(8);
+  crypto.getRandomValues(rand);
+  const nonceStr = bytesToHex(rand);
+  const enc = new TextEncoder();
+  const plainBytes = enc.encode(innerText);
+  const cipherBytes = await xorKeystream(plainBytes, keyStr, nonceStr);
+  const prefixBytes = enc.encode(`${keyStr}:${nonceStr}:mac:`);
+  const macInput = new Uint8Array(prefixBytes.length + cipherBytes.length);
+  macInput.set(prefixBytes, 0);
+  macInput.set(cipherBytes, prefixBytes.length);
+  const macHash = await sha256Bytes(macInput);
+  const macHex = bytesToHex(macHash).slice(0, 24);
+  return `e1.${nonceStr}.${macHex}.${uint8ArrayToBase64Url(cipherBytes)}`;
+}
+
 export async function encryptRpcPacket(innerText, keyStr, uid) {
   const cleanUid = Math.trunc(Number(uid));
   if (!Number.isFinite(cleanUid) || cleanUid <= 0) {
