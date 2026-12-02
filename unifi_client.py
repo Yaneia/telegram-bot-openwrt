@@ -36,7 +36,7 @@ class UniFiClient:
       - WLAN (SSID) listing & enable/disable toggles
       - AP & Switch monitoring (CPU, RAM, Uptime, clients, PoE ports)
       - AP Reboot, LED override toggle (on/off/default), PoE port power-cycle
-      - Active Wi-Fi/Wired clients with signal (dBm), AP name, SSID, Kick (reconnect) & Block/Unblock
+      - Active Wi-Fi/Wired clients telemetry (used to enrich LAN WOL status)
     """
 
     def __init__(self, cfg: UniFiConfig):
@@ -51,7 +51,7 @@ class UniFiClient:
             total=2,
             backoff_factor=0.3,
             status_forcelist=(429, 502, 503, 504),
-            allowed_methods=frozenset(["GET", "POST", "PUT"]),
+            allowed_methods=frozenset(["GET"]),
         )
         adapter = HTTPAdapter(max_retries=retry, pool_maxsize=4)
         self.session.mount("https://", adapter)
@@ -61,6 +61,13 @@ class UniFiClient:
         self._csrf_token: Optional[str] = None
         self._logged_in_at: float = 0.0
         self._site_verified: bool = False
+
+    def close(self) -> None:
+        """Close the underlying HTTP session."""
+        try:
+            self.session.close()
+        except Exception:
+            pass
 
     def _headers(self) -> Dict[str, str]:
         hdrs = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -126,16 +133,18 @@ class UniFiClient:
     def _request(
         self,
         method: str,
-        subpath: str,
+        subpath: str = "",
         payload: Optional[Dict[str, Any]] = None,
         _retried: bool = False,
+        raw_path: Optional[str] = None,
     ) -> Any:
         if not self.cfg.api_key and (
             not self._logged_in_at or (time.time() - self._logged_in_at) > 45 * 60
         ):
             self.authenticate()
 
-        url = self._site_url(subpath)
+        url = self._raw_url(raw_path) if raw_path is not None else self._site_url(subpath)
+        label = raw_path or subpath
         try:
             resp = self.session.request(
                 method=method.upper(),
@@ -155,17 +164,20 @@ class UniFiClient:
             if resp.status_code in (401, 403) and not _retried and not self.cfg.api_key:
                 self._logged_in_at = 0.0
                 self.authenticate()
-                return self._request(method, subpath, payload, _retried=True)
+                return self._request(method, subpath, payload, _retried=True, raw_path=raw_path)
 
             resp.raise_for_status()
             if not resp.text:
                 return {}
-            body = resp.json()
+            try:
+                body = resp.json()
+            except ValueError as e:
+                raise UniFiError(f"Invalid JSON from UniFi {method} {label}: {e}") from e
             if isinstance(body, dict) and "data" in body:
                 return body["data"]
             return body
         except requests.RequestException as e:
-            raise UniFiError(f"UniFi API {method} {subpath} error: {e}") from e
+            raise UniFiError(f"UniFi API {method} {label} error: {e}") from e
 
     # ---------------- High-Level Queries ----------------
     def get_wlans(self) -> List[Dict[str, Any]]:
@@ -204,30 +216,23 @@ class UniFiClient:
             return
         self._site_verified = True
         try:
-            resp = self.session.get(
-                self._raw_url("api/self/sites"),
-                headers=self._headers(),
-                timeout=self.cfg.timeout,
-            )
-            if resp.status_code == 200 and resp.text:
-                body = resp.json()
-                sites = body.get("data") if isinstance(body, dict) else body
-                if isinstance(sites, list) and sites:
-                    names = [str(s.get("name") or "") for s in sites if isinstance(s, dict)]
-                    if self.cfg.site not in names:
-                        # Check if user passed site 'desc' instead of internal 'name', or fall back to first site
-                        matched = next(
-                            (
-                                str(s.get("name"))
-                                for s in sites
-                                if isinstance(s, dict)
-                                and str(s.get("desc") or "").lower() == self.cfg.site.lower()
-                            ),
-                            names[0] if names else self.cfg.site,
-                        )
-                        if matched:
-                            log.info("UniFi resolved site '%s' -> '%s'", self.cfg.site, matched)
-                            self.cfg.site = matched
+            sites = self._request("GET", raw_path="api/self/sites")
+            if isinstance(sites, list) and sites:
+                names = [str(s.get("name") or "") for s in sites if isinstance(s, dict)]
+                if self.cfg.site not in names:
+                    # Check if user passed site 'desc' instead of internal 'name', or fall back to first site
+                    matched = next(
+                        (
+                            str(s.get("name"))
+                            for s in sites
+                            if isinstance(s, dict)
+                            and str(s.get("desc") or "").lower() == self.cfg.site.lower()
+                        ),
+                        names[0] if names else self.cfg.site,
+                    )
+                    if matched:
+                        log.info("UniFi resolved site '%s' -> '%s'", self.cfg.site, matched)
+                        self.cfg.site = matched
         except Exception as e:
             log.debug("UniFi site auto-resolve skipped: %s", e)
 
@@ -246,17 +251,11 @@ class UniFiClient:
         # Fallback: On newer UniFi OS / Network 8.x+, if stat/sta is empty, try v2 active clients endpoint
         if not raw_clients:
             try:
-                v2_resp = self.session.get(
-                    self._raw_url(f"v2/api/site/{self.cfg.site}/clients/active"),
-                    headers=self._headers(),
-                    timeout=self.cfg.timeout,
+                v2_body = self._request(
+                    "GET", raw_path=f"v2/api/site/{self.cfg.site}/clients/active"
                 )
-                if v2_resp.status_code == 200 and v2_resp.text:
-                    v2_body = v2_resp.json()
-                    if isinstance(v2_body, list):
-                        raw_clients = v2_body
-                    elif isinstance(v2_body, dict) and isinstance(v2_body.get("data"), list):
-                        raw_clients = v2_body["data"]
+                if isinstance(v2_body, list):
+                    raw_clients = v2_body
             except Exception as e:
                 log.debug("UniFi v2 clients fallback error: %s", e)
 
@@ -388,13 +387,4 @@ class UniFiClient:
             "cmd/devmgr",
             {"cmd": "power-cycle", "mac": switch_mac.lower(), "port_idx": int(port_idx)},
         )
-        return True
-
-    def kick_client(self, client_mac: str) -> bool:
-        self._request("POST", "cmd/stamgr", {"cmd": "kick-sta", "mac": client_mac.lower()})
-        return True
-
-    def set_client_block(self, client_mac: str, block: bool) -> bool:
-        cmd = "block-sta" if block else "unblock-sta"
-        self._request("POST", "cmd/stamgr", {"cmd": cmd, "mac": client_mac.lower()})
         return True

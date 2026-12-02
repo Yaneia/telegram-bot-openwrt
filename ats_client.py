@@ -1,5 +1,6 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import copy
 from dataclasses import dataclass, field
 import datetime as dt
 import hashlib
@@ -712,6 +713,17 @@ class AtsClient:
         self._enforced_total: int = 0
         self._bg_task: Optional[asyncio.Task] = None
         self._stop_event: Optional[asyncio.Event] = None
+        self._closed: bool = False
+
+    def close(self) -> None:
+        """Shutdown internal witness thread pool idempotently."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._witness_pool.shutdown(wait=False)
+        except Exception:
+            pass
 
     def poll_sync(
         self,
@@ -728,7 +740,7 @@ class AtsClient:
             and self._last_raw is not None
             and (now_m - self._last_polled_mono) <= max_age_sec
         ):
-            return self._last_raw
+            return copy.deepcopy(self._last_raw)
 
         with self._io_lock:
             now_m = time.monotonic()
@@ -739,7 +751,7 @@ class AtsClient:
                 and self._last_raw is not None
                 and (now_m - self._last_polled_mono) <= max_age_sec
             ):
-                return self._last_raw
+                return copy.deepcopy(self._last_raw)
 
             enforce_a = self.cfg.enforce_source_a if override_enforce_a is None else override_enforce_a
             raw = _check_ats_and_witnesses(
@@ -769,7 +781,7 @@ class AtsClient:
 
             self._last_raw = raw
             self._last_polled_mono = time.monotonic()
-            return raw
+            return copy.deepcopy(raw)
 
     def get_miniapp_snapshot(self, force: bool = False, include_ip: bool = False) -> Dict[str, Any]:
         """Компактное представление для `#state=...` и RPC (IP включается только для admin)."""
@@ -884,7 +896,7 @@ class AtsClient:
             except asyncio.CancelledError:
                 pass
             self._bg_task = None
-        self._witness_pool.shutdown(wait=False)
+        self.close()
 
     async def _monitor_loop(
         self,

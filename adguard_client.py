@@ -30,11 +30,18 @@ class AdGuardClient:
             total=3,
             backoff_factor=0.4,
             status_forcelist=(429, 500, 502, 503, 504),
-            allowed_methods=frozenset(["GET", "POST"]),
+            allowed_methods=frozenset(["GET"]),
         )
         adapter = HTTPAdapter(max_retries=retry, pool_maxsize=4)
         self.session.mount("https://", adapter)
         self.session.mount("http://", adapter)
+
+    def close(self) -> None:
+        """Close the underlying HTTP session."""
+        try:
+            self.session.close()
+        except Exception:
+            pass
 
     def _url(self, path: str) -> str:
         return self.cfg.base_url.rstrip("/") + "/" + path.lstrip("/")

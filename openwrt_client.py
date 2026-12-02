@@ -39,12 +39,14 @@ class OpenWrtClient:
             # Quiet the InsecureRequestWarning spam when TLS verification is off.
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-        # robust retries for transient issues
+        # Retry connect-level failures only; never auto-retry mutating LuCI POST calls on HTTP 5xx
         retry = Retry(
-            total=3,
-            backoff_factor=0.4,
-            status_forcelist=(429, 500, 502, 503, 504),
-            allowed_methods=frozenset(["POST"]),
+            total=2,
+            connect=2,
+            read=0,
+            status=0,
+            backoff_factor=0.3,
+            allowed_methods=frozenset(),
         )
         adapter = HTTPAdapter(max_retries=retry, pool_maxsize=4)
         self.session.mount("https://", adapter)
@@ -55,6 +57,13 @@ class OpenWrtClient:
 
         # sane default timeout for every HTTP call
         self._timeout = (5, 10)  # (connect, read)
+
+    def close(self) -> None:
+        """Close the underlying HTTP session."""
+        try:
+            self.session.close()
+        except Exception:
+            pass
 
     def _url(self, endpoint: str) -> str:
         return f"{self.base}/{endpoint}"
@@ -116,9 +125,16 @@ class OpenWrtClient:
                 self._token = None  # force re-auth
                 return self._call(endpoint, method, params, _retried=True)
             resp.raise_for_status()
-            return resp.json().get("result")
         except requests.RequestException as e:
             raise OpenWrtError(f"{endpoint}.{method} error on {self.cfg.ip}: {e}") from e
+
+        try:
+            body = resp.json()
+        except ValueError as e:
+            raise OpenWrtError(f"Invalid JSON from {self.cfg.ip} on {endpoint}.{method}: {e}") from e
+        if not isinstance(body, dict):
+            raise OpenWrtError(f"Unexpected JSON response type from {self.cfg.ip} on {endpoint}.{method}")
+        return body.get("result")
 
     def uci_get(self, package: str, section: str, option: Optional[str] = None) -> Any:
         params = [package, section] + ([option] if option else [])
@@ -303,7 +319,7 @@ class OpenWrtClient:
 
     def get_connected_clients(self) -> List[Dict[str, Any]]:
         """
-        Fetch DHCP leases, ARP table, static DHCP host names, and blocked MAC rules
+        Fetch DHCP leases, ARP table, and static DHCP host names
         in a single sys.exec call to return all known LAN & Wi-Fi clients.
         """
         cmd = (
@@ -311,9 +327,7 @@ class OpenWrtClient:
             "echo '---ARP---'; "
             "cat /proc/net/arp 2>/dev/null || true; "
             "echo '---UCI_DHCP---'; "
-            "uci show dhcp 2>/dev/null | grep -E '\\.(name|mac|ip)=' || true; "
-            "echo '---UCI_FW---'; "
-            "uci show firewall 2>/dev/null | grep 'tma_block_' || true"
+            "uci show dhcp 2>/dev/null | grep -E '\\.(name|mac|ip)=' || true"
         )
         raw = self.sys_exec(cmd)
         parts = raw.split("---ARP---")
@@ -321,10 +335,7 @@ class OpenWrtClient:
         rest1 = parts[1] if len(parts) > 1 else ""
         parts2 = rest1.split("---UCI_DHCP---")
         arp_text = parts2[0].strip() if len(parts2) > 0 else ""
-        rest2 = parts2[1] if len(parts2) > 1 else ""
-        parts3 = rest2.split("---UCI_FW---")
-        uci_dhcp_text = parts3[0].strip() if len(parts3) > 0 else ""
-        uci_fw_text = parts3[1].strip() if len(parts3) > 1 else ""
+        uci_dhcp_text = parts2[1].strip() if len(parts2) > 1 else ""
 
         # Parse static DHCP host entries from uci show dhcp
         static_hosts: Dict[str, Dict[str, str]] = {}
@@ -352,16 +363,6 @@ class OpenWrtClient:
                         static_name_by_mac[m_low] = name_raw
                     if ip_raw:
                         static_ip_by_mac[m_low] = ip_raw
-
-        # Parse blocked MACs from firewall rules named tma_block_<mac_hex>
-        blocked_macs = set()
-        for line in uci_fw_text.splitlines():
-            if "tma_block_" in line:
-                idx = line.find("tma_block_")
-                hex_part = line[idx + len("tma_block_") : idx + len("tma_block_") + 12].lower()
-                if len(hex_part) == 12:
-                    mac_str = ":".join(hex_part[i : i + 2] for i in range(0, 12, 2))
-                    blocked_macs.add(mac_str)
 
         # Parse ARP table: IP HWtype Flags HWaddress Mask Device
         arp_by_mac: Dict[str, Dict[str, Any]] = {}
@@ -398,7 +399,6 @@ class OpenWrtClient:
                     "mac": mac_norm,
                     "online": bool(arp_entry.get("online", False)),
                     "interface": arp_entry.get("interface", "lan"),
-                    "blocked": mac_norm in blocked_macs,
                     "expires": int(expiry) if expiry.isdigit() else 0,
                 }
 
@@ -411,11 +411,10 @@ class OpenWrtClient:
                     "mac": mac_norm,
                     "online": True,
                     "interface": arp_entry.get("interface", "lan"),
-                    "blocked": mac_norm in blocked_macs,
                     "expires": 0,
                 }
 
-        # Also include any currently blocked MACs or static hosts not yet in list
+        # Also include any static DHCP hosts not yet in list
         for mac_norm, s_name in static_name_by_mac.items():
             if mac_norm not in clients_by_mac:
                 clients_by_mac[mac_norm] = {
@@ -424,49 +423,12 @@ class OpenWrtClient:
                     "mac": mac_norm,
                     "online": False,
                     "interface": "lan",
-                    "blocked": mac_norm in blocked_macs,
                     "expires": 0,
                 }
 
         result = list(clients_by_mac.values())
         result.sort(key=lambda c: (not c["online"], c["hostname"].lower(), c["ip"]))
         return result
-
-    def kick_wifi_client(self, mac: str) -> bool:
-        """Disconnect/deauthenticate a Wi-Fi client across all local OpenWrt hostapd interfaces."""
-        clean_mac = mac.strip().lower()
-        cmd = (
-            "for iface in $(ubus list hostapd.* 2>/dev/null); do "
-            f"ubus call $iface del_client '{{\"addr\":\"{clean_mac}\",\"reason\":5,\"deauth\":true,\"ban_time\":3000}}' 2>/dev/null || true; "
-            "done"
-        )
-        self.sys_exec(cmd)
-        return True
-
-    def set_client_block(self, mac: str, block: bool, hostname: str = "") -> bool:
-        """Block or unblock a client's WAN/forwarding traffic via OpenWrt UCI firewall rule."""
-        clean_mac = mac.strip().lower()
-        hex_id = clean_mac.replace(":", "").replace("-", "")[:12]
-        rule_sec = f"tma_block_{hex_id}"
-        if block:
-            rule_name = f"Block_{hostname or clean_mac}"
-            cmd = (
-                f"uci set firewall.{rule_sec}=rule; "
-                f"uci set firewall.{rule_sec}.name='{rule_name}'; "
-                f"uci set firewall.{rule_sec}.src='lan'; "
-                f"uci set firewall.{rule_sec}.dest='wan'; "
-                f"uci set firewall.{rule_sec}.src_mac='{clean_mac}'; "
-                f"uci set firewall.{rule_sec}.target='REJECT'; "
-                f"uci set firewall.{rule_sec}.enabled='1'; "
-                "uci commit firewall && /etc/init.d/firewall reload >/dev/null 2>&1 || true"
-            )
-        else:
-            cmd = (
-                f"uci -q delete firewall.{rule_sec} || true; "
-                "uci commit firewall && /etc/init.d/firewall reload >/dev/null 2>&1 || true"
-            )
-        self.sys_exec(cmd)
-        return True
 
     def reboot(self) -> None:
         """

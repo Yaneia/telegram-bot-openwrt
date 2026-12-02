@@ -1,30 +1,27 @@
 #!/usr/bin/env python3
 import argparse
 import asyncio
-import base64
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import json
 import logging
 import os
+from typing import Any, Dict, List, Optional, Set, Tuple
 import yaml
-from concurrent.futures import ThreadPoolExecutor
-from typing import Dict, Any, List, Tuple, Set, Optional
 
 from wakeonlan import send_magic_packet
 
 from adguard_client import AdGuardClient, AdGuardConfig, AdGuardError
-from ats_client import AtsClient, AtsError, build_ats_config_from_settings_or_env
+from ats_client import AtsClient, build_ats_config_from_settings_or_env
 from auth import AccessManager
-from dtek_client import DtekClient, DtekConfig, DtekError
+from codec_utils import audit_log, b64url_decode, parse_int
+from control_plane import ControlPlane
+from dtek_client import DtekClient, DtekConfig
 from ecoflow_client import EcoflowClient, build_ecoflow_config
 from openwrt_client import OpenWrtClient, RouterConfig, OpenWrtError
 from rpc_bridge import ServerlessRpcBridge, derive_rpc_credentials
-from state_codec import (
-    build_serverless_snapshot,
-    encode_combined_snapshot_with_budget,
-    encode_state_token,
-    split_snapshot_into_app_tokens,
-)
-from unifi_client import UniFiClient, UniFiConfig, UniFiError
+from state_codec import encode_combined_snapshot_with_budget
+from unifi_client import UniFiClient, UniFiConfig
 from webapp_server import WebAppServer
 
 # ---------------- Logging ----------------
@@ -64,503 +61,299 @@ def load_settings(settings_path: str = SETTINGS_FILE) -> Dict[str, Any]:
     return data
 
 
-settings = load_settings()
-adguard_cfg = settings.get("adguard")
-ADGUARD: Optional[AdGuardClient] = None
-ADGUARD_DEFAULT_DURATION_MS = 600000
+@dataclass
+class BotRuntime:
+    settings: Dict[str, Any]
+    base_dir: str
+    bot_token: str
+    admin_user_ids: Set[int]
+    wake_on_lan_hosts: Dict[str, Dict[str, str]]
+    access_manager: AccessManager
+    router_clients: Dict[str, OpenWrtClient]
+    adguard: Optional[AdGuardClient]
+    adguard_default_duration_ms: int
+    unifi: Optional[UniFiClient]
+    dtek: Optional[DtekClient]
+    ats: Optional[AtsClient]
+    ecoflow: Optional[EcoflowClient]
+    webapp_static_url: str
+    webapp_local_server_enabled: bool
+    webapp_host: str
+    webapp_port: int
+    webapp_dev_mode: bool
+    webapp_dev_user_id: Optional[int]
+    chat_menu_enabled: bool
+    rpc_bridge_enabled: bool
+    rpc_creds: Optional[Dict[str, str]]
+    executor: ThreadPoolExecutor
+    control_plane: ControlPlane
+    webapp_server: WebAppServer
+    rpc_bridge: Optional[ServerlessRpcBridge] = None
 
-if adguard_cfg and adguard_cfg.get("base_url"):
-    timeout_cfg = adguard_cfg.get("timeout") or {}
-    ADGUARD_DEFAULT_DURATION_MS = int(adguard_cfg.get("default_duration_ms", 600000))
-    ADGUARD = AdGuardClient(
-        AdGuardConfig(
-            base_url=adguard_cfg["base_url"],
-            username=adguard_cfg.get("username", ""),
-            password=adguard_cfg.get("password", ""),
-            verify_tls=bool(adguard_cfg.get("verify_tls", False)),
-            timeout=(int(timeout_cfg.get("connect", 5)), int(timeout_cfg.get("read", 10))),
+    async def run_blocking(self, func, *args, **kwargs):
+        return await self.control_plane.run_blocking(func, *args, **kwargs)
+
+    async def build_user_state_tokens(
+        self,
+        user,
+        bot_username: str = "",
+        max_per_button_len: int = 1950,
+    ) -> Dict[str, str]:
+        snapshot = await self.control_plane.build_snapshot(
+            user_id=user.id,
+            first_name=getattr(user, "first_name", "") or "",
+            last_name=getattr(user, "last_name", "") or "",
+            username=getattr(user, "username", "") or "",
+            bot_username=bot_username,
         )
-    )
-
-unifi_cfg = settings.get("unifi")
-UNIFI: Optional[UniFiClient] = None
-if unifi_cfg and (unifi_cfg.get("base_url") or unifi_cfg.get("username") or unifi_cfg.get("api_key")):
-    raw_guest_wlans = unifi_cfg.get("guest_wlan_names") or []
-    if isinstance(raw_guest_wlans, str):
-        guest_wlans = [x.strip() for x in raw_guest_wlans.split(",") if x.strip()]
-    else:
-        guest_wlans = [str(x).strip() for x in raw_guest_wlans if x]
-    UNIFI = UniFiClient(
-        UniFiConfig(
-            base_url=str(unifi_cfg.get("base_url") or "https://127.0.0.1:11443"),
-            username=str(unifi_cfg.get("username") or ""),
-            password=str(unifi_cfg.get("password") or ""),
-            api_key=str(unifi_cfg.get("api_key") or ""),
-            site=str(unifi_cfg.get("site") or "default"),
-            verify_tls=bool(unifi_cfg.get("verify_tls", False)),
-            is_unifi_os=unifi_cfg.get("is_unifi_os"),
-            guest_wlan_names=guest_wlans,
+        combined_tok = encode_combined_snapshot_with_budget(
+            snapshot,
+            max_len=max_per_button_len,
         )
-    )
+        return {
+            "combined": combined_tok,
+            "home": combined_tok,
+        }
 
-dtek_cfg = settings.get("dtek") or {}
-DTEK: Optional[DtekClient] = None
-if dtek_cfg.get("enabled", True):
-    DTEK = DtekClient(
-        DtekConfig(
-            db_path=str(dtek_cfg.get("db_path") or "").strip(),
-            enabled=bool(dtek_cfg.get("enabled", True)),
+    async def handle_rpc_request(self, req_data: Dict[str, Any]) -> Dict[str, Any]:
+        """Handle background RPC requests from the Mini App."""
+        user_id = parse_int(req_data.get("user_id"), min_val=1) or 0
+        if not self.access_manager.is_authorized(user_id):
+            return {"ok": False, "error": "Нет доступа."}
+
+        action = str(req_data.get("action") or "")
+        first_name = str(req_data.get("first_name") or "")
+        username = str(req_data.get("username") or "")
+
+        msg = ""
+        if action and action != "get_state":
+            res = await self.control_plane.execute_command(user_id, req_data, source="rpc")
+            msg = res.get("message", "")
+
+        home_actions = {"wifi_toggle", "adguard_toggle", "ats_check", "ecoflow_check"}
+        snap_scope = (
+            "home"
+            if action in home_actions or (action == "refresh_state" and req_data.get("tab") == "home")
+            else None
         )
-    )
 
-ats_parsed_cfg = build_ats_config_from_settings_or_env(settings.get("ats"), BASE_DIR)
-ATS: Optional[AtsClient] = AtsClient(ats_parsed_cfg) if ats_parsed_cfg else None
-
-ecoflow_parsed_cfg = build_ecoflow_config(settings.get("ecoflow"))
-ECOFLOW: Optional[EcoflowClient] = EcoflowClient(ecoflow_parsed_cfg) if ecoflow_parsed_cfg else None
-
-BOT_TOKEN: str = settings["bot_token"]
-wake_on_lan_hosts: Dict[str, Dict[str, str]] = settings["wake_on_lan_hosts"] or {}
-ADMIN_USER_IDS: Set[int] = {int(x) for x in (settings.get("admin_user_ids") or [])}
-
-# Shared Access / Whitelist Manager
-access_manager = AccessManager(WHITELIST_FILE, ADMIN_USER_IDS)
-
-# WebApp configuration
-# By default, 'enabled' is False so NO port is opened on the router (100% Serverless mode via GitHub Pages + WebApp.sendData)
-DEFAULT_GITHUB_PAGES_URL = "https://yaneia.github.io/telegram-bot-openwrt/"
-webapp_cfg: Dict[str, Any] = settings.get("webapp") or {}
-_raw_static_url = str(
-    webapp_cfg.get("static_url")
-    or webapp_cfg.get("public_url")
-    or DEFAULT_GITHUB_PAGES_URL
-).strip()
-if _raw_static_url and not _raw_static_url.endswith("/") and not _raw_static_url.endswith(".html"):
-    _raw_static_url += "/"
-WEBAPP_STATIC_URL: str = _raw_static_url
-WEBAPP_LOCAL_SERVER_ENABLED: bool = bool(webapp_cfg.get("enabled", False))
-WEBAPP_HOST: str = str(webapp_cfg.get("host", "127.0.0.1"))
-WEBAPP_PORT: int = int(webapp_cfg.get("port", 8080))
-WEBAPP_DEV_MODE: bool = bool(
-    webapp_cfg.get("dev_mode", False) or os.environ.get("TMA_DEV_MODE") == "1"
-)
-WEBAPP_DEV_USER_ID: Optional[int] = (
-    int(webapp_cfg["dev_user_id"]) if webapp_cfg.get("dev_user_id") else None
-)
-CHAT_MENU_ENABLED: bool = bool(
-    webapp_cfg.get("chat_menu_enabled", settings.get("chat_menu_enabled", False))
-)
-RPC_BRIDGE_ENABLED: bool = bool(webapp_cfg.get("rpc_bridge", True))
-RPC_CREDS: Optional[Dict[str, str]] = (
-    derive_rpc_credentials(BOT_TOKEN) if RPC_BRIDGE_ENABLED else None
-)
-
-# routers: { name: OpenWrtClient }
-router_clients: Dict[str, OpenWrtClient] = {
-    name: OpenWrtClient(
-        RouterConfig(
-            ip=rcfg["ip"],
-            username=rcfg.get("username", "root"),
-            password=rcfg["password"],
-            verify_tls=rcfg.get("verify_tls", False),
-            guest_network_device=rcfg.get("guest_network_device"),
+        fresh_snapshot = await self.control_plane.build_snapshot(
+            user_id=user_id,
+            first_name=first_name,
+            username=username,
+            scope=snap_scope,
+            bot_username="",
         )
-    )
-    for name, rcfg in settings["routers"].items()
-}
+        return {
+            "ok": True,
+            "message": msg,
+            "snapshot": fresh_snapshot,
+        }
 
-# Run blocking work in a thread (HTTP requests)
-_executor = ThreadPoolExecutor(max_workers=8)
+    async def execute_miniapp_command(self, user_id: int, payload: Dict[str, Any]) -> str:
+        res = await self.control_plane.execute_command(user_id, payload, source="miniapp")
+        return str(res.get("message") or "")
 
-webapp_server = WebAppServer(
-    bot_token=BOT_TOKEN,
-    access_manager=access_manager,
-    router_clients=router_clients,
-    adguard_client=ADGUARD,
-    adguard_default_duration_ms=ADGUARD_DEFAULT_DURATION_MS,
-    wol_hosts=wake_on_lan_hosts,
-    executor=_executor,
-    host=WEBAPP_HOST,
-    port=WEBAPP_PORT,
-    dev_mode=WEBAPP_DEV_MODE,
-    dev_user_id=WEBAPP_DEV_USER_ID,
-    ats_client=ATS,
-    ecoflow_client=ECOFLOW,
-)
+    async def shutdown(self) -> None:
+        """Stop background tasks, close network clients/bridges, and shutdown thread executor."""
+        if self.ecoflow is not None:
+            await self.ecoflow.stop_background_monitor()
+            self.ecoflow.close()
+        if self.ats is not None:
+            await self.ats.stop_background_monitor()
+        if self.rpc_bridge is not None:
+            self.rpc_bridge.stop()
+            self.rpc_bridge = None
+        await self.webapp_server.stop()
 
-
-async def run_blocking(func, *args, **kwargs):
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(_executor, lambda: func(*args, **kwargs))
-
-
-def _format_user_list() -> str:
-    users = access_manager.list_users()
-    if not users:
-        return "Whitelist is empty."
-    lines = [
-        f"- {u['user_id']} ({'admin' if u['role'] == 'admin' else 'user'})"
-        for u in users
-    ]
-    return "Authorized users:\n" + "\n".join(lines)
+        for client in self.router_clients.values():
+            client.close()
+        if self.adguard is not None:
+            self.adguard.close()
+        if self.unifi is not None:
+            self.unifi.close()
+        self.executor.shutdown(wait=False, cancel_futures=True)
 
 
-async def build_user_state_tokens(
-    user,
-    bot_username: str = "",
-    max_per_button_len: int = 1950,
-) -> Dict[str, str]:
-    snapshot = await build_serverless_snapshot(
-        user_id=user.id,
-        first_name=user.first_name or "",
-        username=user.username or "",
-        access=access_manager,
-        router_clients=router_clients,
-        adguard=ADGUARD,
-        wol_hosts=wake_on_lan_hosts,
-        executor=_executor,
-        bot_username=bot_username,
-        unifi=UNIFI,
-        dtek=DTEK,
-        ats=ATS,
-        ecoflow=ECOFLOW,
-        rpc_creds=RPC_CREDS,
-    )
-    combined_tok = encode_combined_snapshot_with_budget(
-        snapshot,
-        max_len=max_per_button_len,
-    )
-    return {
-        "combined": combined_tok,
-        "home": combined_tok,
-    }
+def create_runtime(
+    settings_path: str = SETTINGS_FILE,
+    whitelist_path: str = WHITELIST_FILE,
+    settings_data: Optional[Dict[str, Any]] = None,
+) -> BotRuntime:
+    """Construct and wire BotRuntime without side effects at module import time."""
+    settings = dict(settings_data) if settings_data is not None else load_settings(settings_path)
+    settings.setdefault("wake_on_lan_hosts", {})
+    settings.setdefault("admin_user_ids", [])
+    settings.setdefault("webapp", {})
 
+    base_dir = os.path.dirname(os.path.abspath(settings_path)) if settings_path else BASE_DIR
 
-async def handle_rpc_request(req_data: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Handle background RPC requests from the Mini App so button clicks never close the app
-    and never post messages to the Telegram chat, and full client lists are returned without URL limits.
-    """
-    user_id = int(req_data.get("user_id") or 0)
-    if not access_manager.is_authorized(user_id):
-        return {"ok": False, "error": "Нет доступа."}
-
-    action = str(req_data.get("action") or "")
-    first_name = str(req_data.get("first_name") or "")
-    username = str(req_data.get("username") or "")
-
-    msg = ""
-    if action and action != "get_state":
-        msg = await execute_miniapp_command(user_id, req_data)
-
-    home_actions = {"wifi_toggle", "adguard_toggle", "ats_check", "ats_power_on_mode", "ecoflow_check"}
-    snap_scope = (
-        "home"
-        if action in home_actions or (action == "refresh_state" and req_data.get("tab") == "home")
-        else None
-    )
-
-    fresh_snapshot = await build_serverless_snapshot(
-        user_id=user_id,
-        first_name=first_name,
-        username=username,
-        access=access_manager,
-        router_clients=router_clients,
-        adguard=ADGUARD,
-        wol_hosts=wake_on_lan_hosts,
-        executor=_executor,
-        bot_username="",
-        unifi=UNIFI,
-        dtek=DTEK,
-        ats=ATS,
-        ecoflow=ECOFLOW,
-        rpc_creds=RPC_CREDS,
-        scope=snap_scope,
-    )
-    return {
-        "ok": True,
-        "message": msg,
-        "snapshot": fresh_snapshot,
-    }
-
-
-async def execute_miniapp_command(user_id: int, payload: Dict[str, Any]) -> str:
-    """
-    Execute an action sent from the Serverless Mini App (via WebApp.sendData or deep-link)
-    with strict Role-Based Access Control (RBAC).
-    """
-    if not access_manager.is_authorized(user_id):
-        return "⛔ Нет доступа."
-
-    is_admin = access_manager.is_admin(user_id)
-    action = str(payload.get("action") or "")
-
-    if action == "refresh_state":
-        return "🔄 Состояние пульта обновлено."
-
-    if action == "ats_check":
-        if ATS is None or not ATS.cfg.enabled:
-            return "⚠️ АВР не настроен."
-        try:
-            raw = await run_blocking(ATS.poll_sync, is_admin)
-            src = raw.get("active_source")
-            total_w = (raw.get("totals") or {}).get("total_power_W")
-            w_part = f" • {total_w} Вт" if total_w is not None else ""
-            if src == "A":
-                extra = " (возвращен с УК на DTEK)" if raw.get("enforced_to_source_a") else ""
-                return f"🟢 АВР: Source A (DTEK){extra}{w_part}"
-            if src == "B":
-                return f"🟡 АВР: Source B (Управ. компания){w_part}"
-            return "🔴 АВР и фазы ниже офлайн"
-        except Exception as e:
-            return f"❌ Ошибка опроса АВР: {e}"
-
-    if action == "ecoflow_check":
-        if ECOFLOW is None or not ECOFLOW.cfg.enabled:
-            return "⚠️ Delta2 (EcoFlow) не настроена."
-        try:
-            data = await run_blocking(ECOFLOW.fetch_sync, True)
-            soc = data.get("soc")
-            soc_str = f"{soc:g}%" if soc is not None else "—"
-            in_w = data.get("in_w") if data.get("in_w") is not None else "—"
-            out_w = data.get("out_w") if data.get("out_w") is not None else "—"
-            return f"🔋 {data.get('name', 'Delta2')}: {soc_str} • Вход {in_w} Вт / Выход {out_w} Вт"
-        except Exception as e:
-            return f"❌ Ошибка опроса Delta2: {e}"
-
-    # 1. Guest Wi-Fi Toggle (allowed for 'user' and 'admin')
-    # Supports target: "all" (both OpenWrt + UniFi guest), "openwrt" (all OpenWrt routers), "unifi" (all UniFi guest WLANs), or a specific router name
-    if action == "wifi_toggle":
-        mode = str(payload.get("mode") or "off").lower()
-        target_router = str(payload.get("router") or "all")
-        if mode not in ("on", "off"):
-            return "⚠️ Некорректный режим Wi-Fi."
-
-        errors = []
-        toggled_parts = []
-
-        async def _toggle_owrt(rname: str, client: OpenWrtClient):
-            try:
-                await run_blocking(client.toggle_guest_wifi, mode)
-                toggled_parts.append(f"OpenWrt ({rname})")
-            except Exception as e:
-                errors.append(f"OpenWrt {rname}: {e}")
-
-        async def _toggle_unifi():
-            try:
-                count = await run_blocking(UNIFI.toggle_guest_wlans, mode == "on")
-                if count > 0:
-                    toggled_parts.append("UniFi Guest")
-            except Exception as e:
-                errors.append(f"UniFi: {e}")
-
-        coros = []
-        if target_router != "unifi":
-            targets = (
-                {target_router: router_clients[target_router]}
-                if target_router not in ("all", "openwrt") and target_router in router_clients
-                else router_clients
+    adguard_cfg = settings.get("adguard")
+    adguard: Optional[AdGuardClient] = None
+    adguard_default_duration_ms = 600000
+    if adguard_cfg and adguard_cfg.get("base_url"):
+        timeout_cfg = adguard_cfg.get("timeout") or {}
+        adguard_default_duration_ms = int(adguard_cfg.get("default_duration_ms", 600000))
+        adguard = AdGuardClient(
+            AdGuardConfig(
+                base_url=adguard_cfg["base_url"],
+                username=adguard_cfg.get("username", ""),
+                password=adguard_cfg.get("password", ""),
+                verify_tls=bool(adguard_cfg.get("verify_tls", False)),
+                timeout=(int(timeout_cfg.get("connect", 5)), int(timeout_cfg.get("read", 10))),
             )
-            for rname, client in targets.items():
-                coros.append(_toggle_owrt(rname, client))
-
-        if target_router in ("all", "unifi") and UNIFI is not None:
-            coros.append(_toggle_unifi())
-
-        if coros:
-            await asyncio.gather(*coros)
-
-        label = "ВКЛЮЧЕН ✅" if mode == "on" else "ВЫКЛЮЧЕН 🌙"
-        scope = " + ".join(toggled_parts) if toggled_parts else target_router
-        if errors:
-            return f"⚠️ Гостевой Wi-Fi {label} ({scope}), но с ошибками:\n" + "\n".join(errors)
-        return f"📶 Гостевой Wi-Fi {label} ({scope})."
-
-    # 2. AdGuard Toggle (allowed for 'user' and 'admin')
-    if action == "adguard_toggle":
-        if ADGUARD is None:
-            return "⚠️ AdGuard Home не настроен в settings.yaml."
-        enabled = bool(payload.get("enabled", True))
-        duration_mins = payload.get("duration_minutes")
-        duration_ms = (
-            max(1, int(duration_mins)) * 60 * 1000
-            if (not enabled and duration_mins)
-            else (None if enabled else ADGUARD_DEFAULT_DURATION_MS)
         )
-        try:
-            await run_blocking(ADGUARD.set_protection, enabled, duration_ms)
-            if enabled:
-                return "🛡️ Защита AdGuard Home ВКЛЮЧЕНА ✅"
-            mins = int((duration_ms or 0) / 60000)
-            return f"⏸️ Защита AdGuard Home приостановлена на {mins} мин."
-        except AdGuardError as e:
-            return f"❌ Ошибка AdGuard: {e}"
 
-    # 2b. UniFi WLAN Toggle (allowed for 'admin', or for 'user' if the WLAN is marked is_guest)
-    if action == "unifi_wlan_toggle":
-        if UNIFI is None:
-            return "⚠️ UniFi Controller не настроен в settings.yaml."
-        wlan_id = str(payload.get("wlan_id") or "").strip()
-        wlan_name = str(payload.get("name") or wlan_id)
-        enabled = bool(payload.get("enabled", True))
-        try:
-            if not is_admin:
-                wlans = await run_blocking(UNIFI.get_wlans)
-                matched = next((w for w in wlans if w["id"] == wlan_id), None)
-                if not matched or not matched.get("is_guest"):
-                    return "⛔ Обычным пользователям разрешено управлять только гостевыми сетями UniFi."
-            await run_blocking(UNIFI.toggle_wlan, wlan_id, enabled)
-            state_str = "ВКЛЮЧЕНА ✅" if enabled else "ВЫКЛЮЧЕНА 🌙"
-            return f"🛜 Сеть UniFi «{wlan_name}» {state_str}."
-        except UniFiError as e:
-            return f"❌ Ошибка UniFi WLAN: {e}"
+    unifi_cfg = settings.get("unifi")
+    unifi: Optional[UniFiClient] = None
+    if unifi_cfg and (unifi_cfg.get("base_url") or unifi_cfg.get("username") or unifi_cfg.get("api_key")):
+        raw_guest_wlans = unifi_cfg.get("guest_wlan_names") or []
+        if isinstance(raw_guest_wlans, str):
+            guest_wlans = [x.strip() for x in raw_guest_wlans.split(",") if x.strip()]
+        else:
+            guest_wlans = [str(x).strip() for x in raw_guest_wlans if x]
+        unifi = UniFiClient(
+            UniFiConfig(
+                base_url=str(unifi_cfg.get("base_url") or "https://127.0.0.1:11443"),
+                username=str(unifi_cfg.get("username") or ""),
+                password=str(unifi_cfg.get("password") or ""),
+                api_key=str(unifi_cfg.get("api_key") or ""),
+                site=str(unifi_cfg.get("site") or "default"),
+                verify_tls=bool(unifi_cfg.get("verify_tls", False)),
+                is_unifi_os=unifi_cfg.get("is_unifi_os"),
+                guest_wlan_names=guest_wlans,
+            )
+        )
 
-    # ---------------- Admin-Only Actions ----------------
-    if not is_admin:
-        return "⛔ Это действие доступно только администраторам."
+    # DTEK analytics is opt-in (disabled when dtek: section is omitted from settings.yaml)
+    dtek_cfg = settings.get("dtek")
+    dtek: Optional[DtekClient] = None
+    if isinstance(dtek_cfg, dict) and bool(dtek_cfg.get("enabled", True)):
+        dtek = DtekClient(
+            DtekConfig(
+                db_path=str(dtek_cfg.get("db_path") or "").strip(),
+                enabled=True,
+            )
+        )
 
-    if action == "ats_power_on_mode":
-        if ATS is None or not ATS.cfg.enabled:
-            return "⚠️ АВР не настроен."
-        mode = str(payload.get("mode") or "").strip().lower()
-        if mode not in ("on", "off", "memory"):
-            return "⚠️ Режим возврата питания должен быть on, off или memory."
-        try:
-            await run_blocking(ATS.poll_sync, True, 0.0, {"14": mode})
-            return f"⚙️ Режим АВР при возврате Source A установлен: {mode.upper()}."
-        except Exception as e:
-            return f"❌ Не удалось обновить DP 14 на АВР (возможно, Source A сейчас обесточен): {e}"
+    ats_parsed_cfg = build_ats_config_from_settings_or_env(settings.get("ats"), base_dir)
+    ats: Optional[AtsClient] = AtsClient(ats_parsed_cfg) if ats_parsed_cfg else None
 
-    # 2c. UniFi Admin Actions (Restart AP/Switch, LED toggle, PoE cycle, Client kick/block)
-    if action.startswith("unifi_"):
-        if UNIFI is None:
-            return "⚠️ UniFi Controller не настроен в settings.yaml."
-        try:
-            if action == "unifi_device_restart":
-                mac = str(payload.get("mac") or "").strip()
-                dname = str(payload.get("name") or mac)
-                await run_blocking(UNIFI.restart_device, mac)
-                return f"🔄 Перезагрузка точки/устройства UniFi «{dname}» запущена."
-            if action == "unifi_device_led":
-                dev_id = str(payload.get("device_id") or "").strip()
-                mode = str(payload.get("mode") or "default").lower()
-                dname = str(payload.get("name") or dev_id)
-                await run_blocking(UNIFI.set_device_led, dev_id, mode)
-                return f"💡 Индикатор LED на «{dname}» переключен в режим: {mode.upper()}."
-            if action == "unifi_poe_cycle":
-                mac = str(payload.get("mac") or "").strip()
-                port_idx = int(payload.get("port_idx") or 0)
-                pname = str(payload.get("name") or f"Port {port_idx}")
-                await run_blocking(UNIFI.power_cycle_poe_port, mac, port_idx)
-                return f"⚡ Перезагрузка питания PoE запущена на порту «{pname}»."
-            if action == "unifi_client_kick":
-                mac = str(payload.get("mac") or "").strip()
-                cname = str(payload.get("hostname") or mac)
-                await run_blocking(UNIFI.kick_client, mac)
-                return f"🔄 Клиент «{cname}» переподключен (Kick)."
-            if action == "unifi_client_block":
-                mac = str(payload.get("mac") or "").strip()
-                block = bool(payload.get("block", True))
-                cname = str(payload.get("hostname") or mac)
-                await run_blocking(UNIFI.set_client_block, mac, block)
-                return f"🚫 Клиент «{cname}» {'ЗАБЛОКИРОВАН' if block else 'РАЗБЛОКИРОВАН'} в UniFi."
-        except Exception as e:
-            return f"❌ Ошибка UniFi: {e}"
+    ecoflow_parsed_cfg = build_ecoflow_config(settings.get("ecoflow"))
+    ecoflow: Optional[EcoflowClient] = EcoflowClient(ecoflow_parsed_cfg) if ecoflow_parsed_cfg else None
 
-    # 2d. Unified OpenWrt Router Client Management (Kick Wi-Fi, Block/Unblock WAN, Wake-on-LAN by MAC)
-    if action == "client_kick":
-        mac = str(payload.get("mac") or "").strip().lower()
-        cname = str(payload.get("hostname") or mac)
-        if not mac:
-            return "⚠️ Не указан MAC клиента."
-        for client in router_clients.values():
-            try:
-                await run_blocking(client.kick_wifi_client, mac)
-            except Exception:
-                pass
-        if UNIFI is not None:
-            try:
-                await run_blocking(UNIFI.kick_client, mac)
-            except Exception:
-                pass
-        return f"🔄 Клиент «{cname}» переподключен (Wi-Fi Kick)."
+    bot_token = str(settings["bot_token"])
+    wake_on_lan_hosts: Dict[str, Dict[str, str]] = settings.get("wake_on_lan_hosts") or {}
+    admin_user_ids: Set[int] = {int(x) for x in (settings.get("admin_user_ids") or [])}
 
-    if action == "client_block":
-        mac = str(payload.get("mac") or "").strip().lower()
-        block = bool(payload.get("block", True))
-        cname = str(payload.get("hostname") or mac)
-        if not mac:
-            return "⚠️ Не указан MAC клиента."
-        errors = []
-        for rname, client in router_clients.items():
-            try:
-                await run_blocking(client.set_client_block, mac, block, cname)
-            except Exception as e:
-                errors.append(f"{rname}: {e}")
-        state_lbl = "ЗАБЛОКИРОВАН 🚫" if block else "РАЗБЛОКИРОВАН ✅"
-        if errors:
-            return f"⚠️ Клиент «{cname}» {state_lbl}, но с ошибками: {'; '.join(errors)}"
-        return f"🛡️ Доступ в интернет для «{cname}» ({mac}) {state_lbl}."
+    access_manager = AccessManager(whitelist_path, admin_user_ids)
 
-    if action == "client_wol":
-        mac = str(payload.get("mac") or "").strip()
-        cname = str(payload.get("hostname") or mac)
-        if not mac:
-            return "⚠️ Не указан MAC для WOL."
-        try:
-            await run_blocking(send_magic_packet, mac, ip_address="255.255.255.255")
-            return f"⚡ Magic Packet (WOL) отправлен на «{cname}» ({mac})."
-        except Exception as e:
-            return f"❌ Ошибка WOL: {e}"
+    webapp_cfg: Dict[str, Any] = settings.get("webapp") or {}
+    raw_static_url = str(
+        webapp_cfg.get("static_url")
+        or webapp_cfg.get("public_url")
+        or os.environ.get("TMA_STATIC_URL")
+        or ""
+    ).strip()
+    if raw_static_url and not raw_static_url.endswith("/") and not raw_static_url.endswith(".html"):
+        raw_static_url += "/"
+    webapp_local_server_enabled = bool(webapp_cfg.get("enabled", False))
+    if not raw_static_url and not webapp_local_server_enabled:
+        log.warning(
+            "webapp.static_url is not configured in settings.yaml; Mini App keyboard button will be hidden."
+        )
 
-    # 3. Wake-on-LAN
-    if action == "wol_wake":
-        host_name = str(payload.get("host") or "").strip()
-        host_cfg = wake_on_lan_hosts.get(host_name)
-        if not host_cfg or not host_cfg.get("mac"):
-            return f"⚠️ Хост '{host_name}' не найден или не задан MAC."
-        ip_broadcast = host_cfg.get("ip") or "255.255.255.255"
-        try:
-            await run_blocking(send_magic_packet, host_cfg["mac"], ip_address=ip_broadcast)
-            return f"⚡ Magic Packet отправлен на {host_name} ({host_cfg['mac']})."
-        except Exception as e:
-            return f"❌ Ошибка WOL для {host_name}: {e}"
+    webapp_host = str(webapp_cfg.get("host", "127.0.0.1"))
+    webapp_port = int(webapp_cfg.get("port", 8080))
+    webapp_dev_mode = bool(
+        webapp_cfg.get("dev_mode", False) or os.environ.get("TMA_DEV_MODE") == "1"
+    )
+    webapp_dev_user_id = (
+        int(webapp_cfg["dev_user_id"]) if webapp_cfg.get("dev_user_id") else None
+    )
+    chat_menu_enabled = bool(
+        webapp_cfg.get("chat_menu_enabled", settings.get("chat_menu_enabled", False))
+    )
+    rpc_bridge_enabled = bool(webapp_cfg.get("rpc_bridge", True))
+    rpc_creds = derive_rpc_credentials(bot_token) if rpc_bridge_enabled else None
 
-    # 4. Router Reboot
-    if action == "router_reboot":
-        rname = str(payload.get("router") or "").strip()
-        client = router_clients.get(rname)
-        if not client:
-            return f"⚠️ Роутер '{rname}' не найден."
-        try:
-            await run_blocking(client.reboot)
-            return f"🔄 Команда перезагрузки отправлена на роутер {rname}."
-        except OpenWrtError as e:
-            return f"❌ Не удалось перезагрузить {rname}: {e}"
+    router_clients: Dict[str, OpenWrtClient] = {
+        name: OpenWrtClient(
+            RouterConfig(
+                ip=rcfg["ip"],
+                username=rcfg.get("username", "root"),
+                password=rcfg["password"],
+                verify_tls=rcfg.get("verify_tls", False),
+                guest_network_device=rcfg.get("guest_network_device"),
+            )
+        )
+        for name, rcfg in settings["routers"].items()
+    }
 
-    # 5. Whitelist User Add / Remove
-    if action == "user_add":
-        raw_uid = str(payload.get("user_id") or "").strip()
-        if not raw_uid.isdigit():
-            return "⚠️ Некорректный Telegram ID."
-        target_uid = int(raw_uid)
-        access_manager.add_user(target_uid)
-        return f"✅ Пользователь {target_uid} добавлен в белый список."
+    executor = ThreadPoolExecutor(max_workers=8)
+    control_plane = ControlPlane(
+        access=access_manager,
+        router_clients=router_clients,
+        adguard=adguard,
+        adguard_default_duration_ms=adguard_default_duration_ms,
+        wol_hosts=wake_on_lan_hosts,
+        executor=executor,
+        unifi=unifi,
+        dtek=dtek,
+        ats=ats,
+        ecoflow=ecoflow,
+        rpc_creds=rpc_creds,
+    )
+    webapp_server = WebAppServer(
+        bot_token=bot_token,
+        access_manager=access_manager,
+        router_clients=router_clients,
+        adguard_client=adguard,
+        adguard_default_duration_ms=adguard_default_duration_ms,
+        wol_hosts=wake_on_lan_hosts,
+        executor=executor,
+        host=webapp_host,
+        port=webapp_port,
+        dev_mode=webapp_dev_mode,
+        dev_user_id=webapp_dev_user_id,
+        ats_client=ats,
+        ecoflow_client=ecoflow,
+        unifi_client=unifi,
+        dtek_client=dtek,
+        control_plane=control_plane,
+    )
 
-    if action == "user_remove":
-        raw_uid = str(payload.get("user_id") or "").strip()
-        if not raw_uid.isdigit():
-            return "⚠️ Некорректный Telegram ID."
-        target_uid = int(raw_uid)
-        if access_manager.remove_user(target_uid):
-            return f"🗑️ Пользователь {target_uid} удалён из белого списка."
-        return f"⚠️ Пользователь {target_uid} не найден в файле белого списка."
-
-    return f"⚠️ Неизвестная команда: {action}"
+    return BotRuntime(
+        settings=settings,
+        base_dir=base_dir,
+        bot_token=bot_token,
+        admin_user_ids=admin_user_ids,
+        wake_on_lan_hosts=wake_on_lan_hosts,
+        access_manager=access_manager,
+        router_clients=router_clients,
+        adguard=adguard,
+        adguard_default_duration_ms=adguard_default_duration_ms,
+        unifi=unifi,
+        dtek=dtek,
+        ats=ats,
+        ecoflow=ecoflow,
+        webapp_static_url=raw_static_url,
+        webapp_local_server_enabled=webapp_local_server_enabled,
+        webapp_host=webapp_host,
+        webapp_port=webapp_port,
+        webapp_dev_mode=webapp_dev_mode,
+        webapp_dev_user_id=webapp_dev_user_id,
+        chat_menu_enabled=chat_menu_enabled,
+        rpc_bridge_enabled=rpc_bridge_enabled,
+        rpc_creds=rpc_creds,
+        executor=executor,
+        control_plane=control_plane,
+        webapp_server=webapp_server,
+    )
 
 
 # ---------------- Telegram Bot Setup ----------------
-def build_bot_application():
+def build_bot_application(runtime: BotRuntime):
     from telegram import (
         Update,
         InlineKeyboardButton,
@@ -591,13 +384,13 @@ def build_bot_application():
         )
 
     def _app_url(app_name: str, state_token: str) -> str:
-        sep = "&" if "?" in WEBAPP_STATIC_URL else "?"
-        return f"{WEBAPP_STATIC_URL}{sep}app={app_name}&state={state_token}"
+        sep = "&" if "?" in runtime.webapp_static_url else "?"
+        return f"{runtime.webapp_static_url}{sep}app={app_name}&state={state_token}"
 
     def build_reply_keyboard_from_tokens(
-        user_id: int, tokens: Dict[str, str]
+        tokens: Dict[str, str]
     ) -> Optional[ReplyKeyboardMarkup]:
-        if not WEBAPP_STATIC_URL.startswith("https://") or not tokens:
+        if not runtime.webapp_static_url.startswith("https://") or not tokens:
             return None
         combined_tok = tokens.get("combined") or tokens.get("home") or ""
         rows: List[List[KeyboardButton]] = [
@@ -609,7 +402,7 @@ def build_bot_application():
             ]
         ]
         util_row = [KeyboardButton("🔄 Обновить пульт")]
-        if CHAT_MENU_ENABLED:
+        if runtime.chat_menu_enabled:
             util_row.append(KeyboardButton("📋 Меню в чате"))
         rows.append(util_row)
         return ReplyKeyboardMarkup(rows, resize_keyboard=True)
@@ -621,24 +414,24 @@ def build_bot_application():
         bot_username: str = "",
         tokens: Optional[Dict[str, str]] = None,
     ):
-        if not WEBAPP_STATIC_URL.startswith("https://"):
+        if not runtime.webapp_static_url.startswith("https://"):
             await message.reply_text(text)
             return None
         if tokens is None:
-            tokens = await build_user_state_tokens(
+            tokens = await runtime.build_user_state_tokens(
                 user, bot_username=bot_username, max_per_button_len=1950
             )
-        reply_kb = build_reply_keyboard_from_tokens(user.id, tokens)
+        reply_kb = build_reply_keyboard_from_tokens(tokens)
         try:
             await message.reply_text(text, reply_markup=reply_kb)
             return tokens
         except BadRequest as e:
             if "too long" in str(e).lower():
                 log.warning("Reply markup exceeded limit (%s), retrying with compact budget...", e)
-                tokens = await build_user_state_tokens(
+                tokens = await runtime.build_user_state_tokens(
                     user, bot_username=bot_username, max_per_button_len=1450
                 )
-                reply_kb = build_reply_keyboard_from_tokens(user.id, tokens)
+                reply_kb = build_reply_keyboard_from_tokens(tokens)
                 await message.reply_text(text, reply_markup=reply_kb)
                 return tokens
             raise
@@ -646,10 +439,10 @@ def build_bot_application():
     def build_inline_menu_markup(
         user_id: int, tokens: Optional[Dict[str, str]] = None
     ) -> InlineKeyboardMarkup:
-        is_admin = access_manager.is_admin(user_id)
+        is_admin = runtime.access_manager.is_admin(user_id)
         button_rows: List[List[InlineKeyboardButton]] = []
 
-        if WEBAPP_STATIC_URL.startswith("https://") and tokens:
+        if runtime.webapp_static_url.startswith("https://") and tokens:
             home_tok = tokens.get("home", "")
             button_rows.append(
                 [
@@ -660,27 +453,24 @@ def build_bot_application():
                 ]
             )
             if is_admin:
-                inline_admin_row = [
-                    InlineKeyboardButton(
-                        "📡 Сеть и WOL (App)",
-                        web_app=WebAppInfo(
-                            url=_app_url("network", tokens.get("network", home_tok))
+                button_rows.append(
+                    [
+                        InlineKeyboardButton(
+                            "📡 Сеть и WOL (App)",
+                            web_app=WebAppInfo(url=_app_url("network", home_tok)),
                         ),
-                    ),
-                    InlineKeyboardButton(
-                        "🔐 Доступ (App)",
-                        web_app=WebAppInfo(
-                            url=_app_url("admin", tokens.get("admin", home_tok))
+                        InlineKeyboardButton(
+                            "🔐 Доступ (App)",
+                            web_app=WebAppInfo(url=_app_url("admin", home_tok)),
                         ),
-                    ),
-                ]
-                button_rows.append(inline_admin_row)
+                    ]
+                )
 
         menu_row = [
             InlineKeyboardButton("📶 WiFi", callback_data="menu_wifi"),
             InlineKeyboardButton("🛡️ AdGuard", callback_data="menu_system_adguard"),
         ]
-        if is_admin and ATS is not None and ATS.cfg.enabled:
+        if is_admin and runtime.ats is not None and runtime.ats.cfg.enabled:
             menu_row.append(InlineKeyboardButton("⚡ АВР", callback_data="menu_ats"))
         button_rows.append(menu_row)
         if is_admin:
@@ -694,7 +484,7 @@ def build_bot_application():
 
     async def ensure_authorized(update: Update) -> bool:
         user_id = update.effective_user.id if update.effective_user else None
-        if not access_manager.is_authorized(user_id):
+        if not runtime.access_manager.is_authorized(user_id):
             target = update.message or (
                 update.callback_query and update.callback_query.message
             )
@@ -708,7 +498,7 @@ def build_bot_application():
 
     async def ensure_admin(update: Update) -> bool:
         user_id = update.effective_user.id if update.effective_user else None
-        if not access_manager.is_admin(user_id):
+        if not runtime.access_manager.is_admin(user_id):
             if update.callback_query:
                 await update.callback_query.answer("Admins only", show_alert=True)
             elif update.message:
@@ -723,22 +513,18 @@ def build_bot_application():
         user = update.effective_user
         bot_username = context.bot.username or ""
 
-        # Check if launched with deep-link command fallback (?start=cmd_<base64url>)
         if context.args and context.args[0].startswith("cmd_"):
             b64_part = context.args[0][4:]
             try:
-                pad = "=" * ((4 - len(b64_part) % 4) % 4)
-                payload = json.loads(
-                    base64.urlsafe_b64decode((b64_part + pad).encode("ascii")).decode("utf-8")
-                )
-                result_msg = await execute_miniapp_command(user.id, payload)
+                payload = json.loads(b64url_decode(b64_part).decode("utf-8"))
+                result_msg = await runtime.execute_miniapp_command(user.id, payload)
                 await safe_reply_with_keyboard(update.message, result_msg, user, bot_username)
                 return
             except Exception as e:
                 log.warning("Failed to parse deep-link cmd: %s", e)
 
         tokens = None
-        if WEBAPP_STATIC_URL.startswith("https://"):
+        if runtime.webapp_static_url.startswith("https://"):
             tokens = await safe_reply_with_keyboard(
                 update.message,
                 "🔒 Пульт готов (работает без открытых портов на роутере).\n"
@@ -746,7 +532,7 @@ def build_bot_application():
                 user,
                 bot_username,
             )
-        if CHAT_MENU_ENABLED or not WEBAPP_STATIC_URL.startswith("https://"):
+        if runtime.chat_menu_enabled or not runtime.webapp_static_url.startswith("https://"):
             await update.message.reply_text(
                 "Меню управления:",
                 reply_markup=build_inline_menu_markup(user.id, tokens),
@@ -756,7 +542,7 @@ def build_bot_application():
         if not await ensure_authorized(update):
             return
         user = update.effective_user
-        if not WEBAPP_STATIC_URL.startswith("https://"):
+        if not runtime.webapp_static_url.startswith("https://"):
             await update.message.reply_text(
                 "Укажите `webapp.static_url` (например, ссылку на ваш GitHub Pages) в `settings.yaml`."
             )
@@ -769,10 +555,6 @@ def build_bot_application():
         )
 
     async def on_webapp_data(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """
-        Receives actions sent from the static Mini App via Telegram.WebApp.sendData().
-        Executes them locally on OpenWrt/AdGuard and refreshes the Reply Keyboard state snapshot.
-        """
         if not await ensure_authorized(update):
             return
         user = update.effective_user
@@ -783,14 +565,14 @@ def build_bot_application():
             await update.message.reply_text("⚠️ Ошибка формата данных от Mini App.")
             return
 
-        result_text = await execute_miniapp_command(user.id, payload)
+        result_text = await runtime.execute_miniapp_command(user.id, payload)
         await safe_reply_with_keyboard(
             update.message, result_text, user, context.bot.username or ""
         )
 
     async def cmd_get_user_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
         uid = update.effective_user.id
-        role = access_manager.get_role(uid)
+        role = runtime.access_manager.get_role(uid)
         if role in ("admin", "user"):
             await update.message.reply_text(
                 f"You're authorized ({role}) ✅\nYour user ID is {uid}."
@@ -805,21 +587,37 @@ def build_bot_application():
     async def cmd_adduser(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await ensure_admin(update):
             return
-        if len(context.args) != 1 or not context.args[0].isdigit():
+        if len(context.args) != 1:
             await update.message.reply_text("Usage: /adduser <user_id>")
             return
-        uid = int(context.args[0])
-        access_manager.add_user(uid)
+        uid = parse_int(context.args[0], min_val=1)
+        if uid is None:
+            await update.message.reply_text("Usage: /adduser <user_id>")
+            return
+        runtime.access_manager.add_user(uid)
+        audit_log(update.effective_user.id, "admin", "chat", "adduser", str(uid), "ok")
         await update.message.reply_text(f"User {uid} added ✅")
 
     async def cmd_userdel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await ensure_admin(update):
             return
-        if len(context.args) != 1 or not context.args[0].isdigit():
+        if len(context.args) != 1:
             await update.message.reply_text("Usage: /userdel <user_id>")
             return
-        uid = int(context.args[0])
-        if access_manager.remove_user(uid):
+        uid = parse_int(context.args[0], min_val=1)
+        if uid is None:
+            await update.message.reply_text("Usage: /userdel <user_id>")
+            return
+        removed = runtime.access_manager.remove_user(uid)
+        audit_log(
+            update.effective_user.id,
+            "admin",
+            "chat",
+            "userdel",
+            str(uid),
+            "ok" if removed else "not_found",
+        )
+        if removed:
             await update.message.reply_text(f"User {uid} removed ✅")
         else:
             await update.message.reply_text(f"User {uid} is not in the whitelist.")
@@ -827,16 +625,16 @@ def build_bot_application():
     async def cmd_listusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await ensure_admin(update):
             return
-        await update.message.reply_text(_format_user_list())
+        await update.message.reply_text(runtime.control_plane.format_user_list_text())
 
     async def cmd_dtek(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await ensure_admin(update):
             return
-        if DTEK is None or not DTEK.cfg.enabled:
+        if runtime.dtek is None or not runtime.dtek.cfg.enabled:
             await update.message.reply_text("⚠️ Интеграция с ДТЕК-ботом отключена в settings.yaml.")
             return
         try:
-            st = await run_blocking(DTEK.get_stats)
+            st = await runtime.run_blocking(runtime.dtek.get_stats)
         except Exception as e:
             await update.message.reply_text(f"❌ Ошибка чтения БД ДТЕК-бота: {e}")
             return
@@ -874,12 +672,12 @@ def build_bot_application():
     async def cmd_ats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await ensure_admin(update):
             return
-        if ATS is None or not ATS.cfg.enabled:
+        if runtime.ats is None or not runtime.ats.cfg.enabled:
             await update.message.reply_text("⚠️ АВР не настроен (задайте секцию `ats:` в `settings.yaml`).")
             return
         try:
-            raw = await run_blocking(ATS.poll_sync, True)
-            text = ATS.format_chat_message(raw, include_ip=True)
+            raw = await runtime.run_blocking(runtime.ats.poll_sync, force=True)
+            text = runtime.ats.format_chat_message(raw, include_ip=True)
         except Exception as e:
             text = f"❌ Ошибка опроса АВР: {e}"
         await update.message.reply_text(text)
@@ -887,12 +685,12 @@ def build_bot_application():
     async def cmd_ecoflow(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await ensure_authorized(update):
             return
-        if ECOFLOW is None or not ECOFLOW.cfg.enabled:
+        if runtime.ecoflow is None or not runtime.ecoflow.cfg.enabled:
             await update.message.reply_text("⚠️ Delta2 не настроена (задайте секцию `ecoflow:` в `settings.yaml`).")
             return
         try:
-            data = await run_blocking(ECOFLOW.fetch_sync, True)
-            text = ECOFLOW.format_chat_message(data)
+            data = await runtime.run_blocking(runtime.ecoflow.fetch_sync, force=True)
+            text = runtime.ecoflow.format_chat_message(data)
         except Exception as e:
             text = f"❌ Ошибка опроса Delta2: {e}"
         await update.message.reply_text(text)
@@ -906,7 +704,7 @@ def build_bot_application():
     async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         q = update.callback_query
         await q.answer()
-        data = q.data
+        data = q.data or ""
         uid = update.effective_user.id if update.effective_user else 0
 
         if data == "menu_main":
@@ -920,12 +718,12 @@ def build_bot_application():
         if data == "menu_ats":
             if not await ensure_admin(update):
                 return
-            if ATS is None or not ATS.cfg.enabled:
+            if runtime.ats is None or not runtime.ats.cfg.enabled:
                 await q.edit_message_text("⚠️ АВР не настроен.", reply_markup=create_reply_markup([[("⬅️ Back", "menu_main")]]))
                 return
             try:
-                raw = await run_blocking(ATS.poll_sync, True)
-                txt = ATS.format_chat_message(raw, include_ip=True)
+                raw = await runtime.run_blocking(runtime.ats.poll_sync, force=True)
+                txt = runtime.ats.format_chat_message(raw, include_ip=True)
             except Exception as e:
                 txt = f"❌ Ошибка опроса АВР: {e}"
             await q.edit_message_text(
@@ -939,7 +737,6 @@ def build_bot_application():
             )
             return
 
-        # WiFi
         if data == "menu_wifi":
             if not await ensure_authorized(update):
                 return
@@ -969,14 +766,22 @@ def build_bot_application():
                 return
             action = "on" if data.endswith("_on") else "off"
             errors = []
-            for name, client in router_clients.items():
+            for name, client in runtime.router_clients.items():
                 try:
-                    await run_blocking(client.toggle_guest_wifi, action)
+                    await runtime.run_blocking(client.toggle_guest_wifi, action)
                     log.info("Guest WiFi %s on %s OK", action, name)
                 except OpenWrtError as e:
                     log.error("Guest WiFi %s on %s FAILED: %s", action, name, e)
                     errors.append(f"{name}: {e}")
 
+            audit_log(
+                uid,
+                runtime.access_manager.get_role(uid),
+                "chat_cb",
+                "wifi_toggle",
+                f"openwrt:{action}",
+                "err" if errors else "ok",
+            )
             status = "ENABLED" if action == "on" else "DISABLED"
             suffix = (
                 ""
@@ -994,12 +799,11 @@ def build_bot_application():
             )
             return
 
-        # AdGuard
         if data == "menu_system_adguard":
             if not await ensure_authorized(update):
                 return
-            back_target = "menu_system" if access_manager.is_admin(uid) else "menu_main"
-            if ADGUARD is None:
+            back_target = "menu_system" if runtime.access_manager.is_admin(uid) else "menu_main"
+            if runtime.adguard is None:
                 await q.edit_message_text(
                     "AdGuard is not configured (missing 'adguard' in settings.yaml).",
                     reply_markup=create_reply_markup([[("⬅️ Back", back_target)]]),
@@ -1030,7 +834,7 @@ def build_bot_application():
         ):
             if not await ensure_authorized(update):
                 return
-            if ADGUARD is None:
+            if runtime.adguard is None:
                 await q.answer("AdGuard not configured", show_alert=True)
                 return
 
@@ -1044,16 +848,25 @@ def build_bot_application():
                 elif data.endswith("_60m"):
                     duration_ms = 60 * 60 * 1000
                 else:
-                    duration_ms = ADGUARD_DEFAULT_DURATION_MS
+                    duration_ms = runtime.adguard_default_duration_ms
 
             try:
-                await run_blocking(ADGUARD.set_protection, enabled, duration_ms)
+                await runtime.run_blocking(runtime.adguard.set_protection, enabled, duration_ms)
+                audit_log(
+                    uid,
+                    runtime.access_manager.get_role(uid),
+                    "chat_cb",
+                    "adguard_toggle",
+                    "on" if enabled else f"off:{duration_ms}ms",
+                    "ok",
+                )
                 if enabled:
                     msg = "AdGuard protection is now ENABLED ✅"
                 else:
                     mins = int(duration_ms / 60000) if duration_ms else 0
                     msg = f"AdGuard protection is now DISABLED ⛔ for {mins} minutes."
             except AdGuardError as e:
+                audit_log(uid, runtime.access_manager.get_role(uid), "chat_cb", "adguard_toggle", str(enabled), "err")
                 msg = f"Failed to change AdGuard protection: {e}"
 
             await q.edit_message_text(
@@ -1062,7 +875,6 @@ def build_bot_application():
             )
             return
 
-        # System (Admin-gated)
         if data == "menu_system":
             if not await ensure_admin(update):
                 return
@@ -1081,19 +893,24 @@ def build_bot_application():
             if not await ensure_admin(update):
                 return
             rows: List[List[Tuple[str, str]]] = []
-            for host in sorted(wake_on_lan_hosts.keys()):
-                rows.append([(f"Wake {host}", f"wol__{host}")])
+            for idx, host in enumerate(sorted(runtime.wake_on_lan_hosts.keys())):
+                rows.append([(f"Wake {host}", f"wol_i_{idx}")])
             rows.append([("⬅️ Back", "menu_system")])
             await q.edit_message_text(
                 "Wake on LAN", reply_markup=create_reply_markup(rows)
             )
             return
 
-        if data.startswith("wol__"):
+        if data.startswith("wol_i_") or data.startswith("wol__"):
             if not await ensure_admin(update):
                 return
-            host_name = data.split("__", 1)[1]
-            host = wake_on_lan_hosts.get(host_name)
+            if data.startswith("wol_i_"):
+                idx = parse_int(data[len("wol_i_"):], min_val=0)
+                host_names = sorted(runtime.wake_on_lan_hosts.keys())
+                host_name = host_names[idx] if (idx is not None and idx < len(host_names)) else ""
+            else:
+                host_name = data.split("__", 1)[1]
+            host = runtime.wake_on_lan_hosts.get(host_name)
             if not host:
                 await q.edit_message_text(
                     f"Unknown host '{host_name}'",
@@ -1105,10 +922,12 @@ def build_bot_application():
             try:
                 if not mac:
                     raise ValueError("no MAC address configured")
-                await run_blocking(send_magic_packet, mac, ip_address=ip_broadcast)
+                await runtime.run_blocking(send_magic_packet, mac, ip_address=ip_broadcast)
+                audit_log(uid, "admin", "chat_cb", "wol_wake", f"{host_name}:{mac}", "ok")
                 msg = f"Sent WOL packet to {host_name}."
             except (ValueError, OSError) as e:
                 log.error("WOL to %s FAILED: %s", host_name, e)
+                audit_log(uid, "admin", "chat_cb", "wol_wake", host_name, "err")
                 msg = f"Failed to wake {host_name}: {e}"
             await q.edit_message_text(
                 msg,
@@ -1129,18 +948,23 @@ def build_bot_application():
             if not await ensure_admin(update):
                 return
             rows = [
-                [(f"Reboot {name}", f"reboot__{name}")]
-                for name in sorted(router_clients.keys())
+                [(f"Reboot {name}", f"reb_i_{idx}")]
+                for idx, name in enumerate(sorted(runtime.router_clients.keys()))
             ]
             rows.append([("⬅️ Back", "menu_system_this")])
             await q.edit_message_text("Reboot", reply_markup=create_reply_markup(rows))
             return
 
-        if data.startswith("reboot__"):
+        if data.startswith("reb_i_") or data.startswith("reboot__"):
             if not await ensure_admin(update):
                 return
-            name = data.split("__", 1)[1]
-            client = router_clients.get(name)
+            if data.startswith("reb_i_"):
+                idx = parse_int(data[len("reb_i_"):], min_val=0)
+                router_names = sorted(runtime.router_clients.keys())
+                name = router_names[idx] if (idx is not None and idx < len(router_names)) else ""
+            else:
+                name = data.split("__", 1)[1]
+            client = runtime.router_clients.get(name)
             if not client:
                 await q.edit_message_text(
                     f"Unknown router '{name}'",
@@ -1150,9 +974,11 @@ def build_bot_application():
                 )
                 return
             try:
-                await run_blocking(client.reboot)
+                await runtime.run_blocking(client.reboot)
+                audit_log(uid, "admin", "chat_cb", "router_reboot", name, "ok")
                 msg = f"Reboot triggered on {name}."
             except OpenWrtError as e:
+                audit_log(uid, "admin", "chat_cb", "router_reboot", name, "err")
                 msg = f"Failed to reboot {name}: {e}"
             await q.edit_message_text(
                 msg,
@@ -1160,7 +986,6 @@ def build_bot_application():
             )
             return
 
-        # Admin
         if data == "menu_admin":
             if not await ensure_admin(update):
                 return
@@ -1224,7 +1049,7 @@ def build_bot_application():
             if not await ensure_admin(update):
                 return
             await q.edit_message_text(
-                _format_user_list(),
+                runtime.control_plane.format_user_list_text(),
                 reply_markup=create_reply_markup([[("⬅️ Back", "menu_admin_users")]]),
             )
             return
@@ -1234,7 +1059,6 @@ def build_bot_application():
     async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text = (update.message.text or "").strip()
 
-        # Quick Reply Keyboard buttons
         if text == "🔄 Обновить пульт":
             await cmd_app(update, context)
             return
@@ -1247,7 +1071,6 @@ def build_bot_application():
             )
             return
 
-        # Admin intake for add/remove user ID
         action = context.user_data.get("awaiting_admin_action")
         if not action:
             return
@@ -1255,27 +1078,36 @@ def build_bot_application():
             context.user_data.pop("awaiting_admin_action", None)
             return
 
-        if not text.isdigit():
+        target_uid = parse_int(text, min_val=1)
+        if target_uid is None:
             await update.message.reply_text(
-                "Please send a numeric user ID (or /cancel)."
+                "Please send a positive numeric user ID (or /cancel)."
             )
             return
 
-        uid = int(text)
+        actor_uid = update.effective_user.id
         if action == "add":
-            access_manager.add_user(uid)
-            await update.message.reply_text(f"User {uid} added ✅")
+            runtime.access_manager.add_user(target_uid)
+            audit_log(actor_uid, "admin", "chat_text", "user_add", str(target_uid), "ok")
+            await update.message.reply_text(f"User {target_uid} added ✅")
         elif action == "del":
-            if access_manager.remove_user(uid):
-                await update.message.reply_text(f"User {uid} removed ✅")
+            removed = runtime.access_manager.remove_user(target_uid)
+            audit_log(
+                actor_uid,
+                "admin",
+                "chat_text",
+                "user_remove",
+                str(target_uid),
+                "ok" if removed else "not_found",
+            )
+            if removed:
+                await update.message.reply_text(f"User {target_uid} removed ✅")
             else:
                 await update.message.reply_text(
-                    f"User {uid} is not in the whitelist."
+                    f"User {target_uid} is not in the whitelist."
                 )
 
         context.user_data.pop("awaiting_admin_action", None)
-
-    rpc_bridge_instance: Optional[ServerlessRpcBridge] = None
 
     async def _notify_admins_ats_transition(
         application: Application,
@@ -1301,69 +1133,60 @@ def build_bot_application():
         old_label = code_labels.get(old_code or "", old_code or "—")
 
         text = (
-            f"{ATS.format_chat_message(raw, include_ip=True)}\n\n"
+            f"{runtime.ats.format_chat_message(raw, include_ip=True)}\n\n"
             f"⏱ Предыдущий режим ({old_label}) длился: {dur_str}"
         )
-        for admin_id in sorted(ADMIN_USER_IDS):
+        for admin_id in sorted(runtime.admin_user_ids):
             try:
                 await application.bot.send_message(chat_id=admin_id, text=text)
             except Exception as exc:
                 log.warning("Не удалось отправить уведомление АВР админу %s: %s", admin_id, exc)
 
     async def _notify_admins_ecoflow_low(application: Application, data: Dict[str, Any]) -> None:
-        text = "⚠️ Низкий заряд батареи!\n\n" + ECOFLOW.format_chat_message(data)
-        for admin_id in sorted(ADMIN_USER_IDS):
+        text = "⚠️ Низкий заряд батареи!\n\n" + runtime.ecoflow.format_chat_message(data)
+        for admin_id in sorted(runtime.admin_user_ids):
             try:
                 await application.bot.send_message(chat_id=admin_id, text=text)
             except Exception as exc:
                 log.warning("Не удалось отправить уведомление Delta2 админу %s: %s", admin_id, exc)
 
     async def post_init(application: Application) -> None:
-        nonlocal rpc_bridge_instance
-        if WEBAPP_LOCAL_SERVER_ENABLED:
-            await webapp_server.start()
+        if runtime.webapp_local_server_enabled:
+            await runtime.webapp_server.start()
         else:
             log.info(
                 "Running in Serverless Mini App mode (no inbound HTTP port opened on router)."
             )
-        if RPC_BRIDGE_ENABLED:
-            rpc_bridge_instance = ServerlessRpcBridge(
-                bot_token=BOT_TOKEN,
+        if runtime.rpc_bridge_enabled:
+            runtime.rpc_bridge = ServerlessRpcBridge(
+                bot_token=runtime.bot_token,
                 loop=asyncio.get_running_loop(),
-                handle_rpc_Async=handle_rpc_request,
+                handle_rpc_async=runtime.handle_rpc_request,
             )
-            rpc_bridge_instance.start()
-        if ATS is not None and ATS.cfg.enabled:
-            ATS.start_background_monitor(
-                executor=_executor,
+            runtime.rpc_bridge.start()
+        if runtime.ats is not None and runtime.ats.cfg.enabled:
+            runtime.ats.start_background_monitor(
+                executor=runtime.executor,
                 on_transition=lambda raw, old_code, dur: _notify_admins_ats_transition(
                     application, raw, old_code, dur
                 ),
             )
-        if ECOFLOW is not None and ECOFLOW.cfg.enabled:
-            ECOFLOW.start_background_monitor(
-                executor=_executor,
+        if runtime.ecoflow is not None and runtime.ecoflow.cfg.enabled:
+            runtime.ecoflow.start_background_monitor(
+                executor=runtime.executor,
                 on_low_battery=lambda data: _notify_admins_ecoflow_low(application, data),
             )
         try:
-            # Ensure no global WebApp menu button is exposed to unauthorized users
             await application.bot.set_chat_menu_button(menu_button=MenuButtonDefault())
         except Exception as e:
             log.debug("Could not reset default chat menu button: %s", e)
 
     async def post_shutdown(application: Application) -> None:
-        if ECOFLOW is not None:
-            await ECOFLOW.stop_background_monitor()
-        if ATS is not None:
-            await ATS.stop_background_monitor()
-        if rpc_bridge_instance is not None:
-            rpc_bridge_instance.stop()
-        if WEBAPP_LOCAL_SERVER_ENABLED:
-            await webapp_server.stop()
+        await runtime.shutdown()
 
     app = (
         ApplicationBuilder()
-        .token(BOT_TOKEN)
+        .token(runtime.bot_token)
         .post_init(post_init)
         .post_shutdown(post_shutdown)
         .build()
@@ -1388,15 +1211,19 @@ def build_bot_application():
     return app
 
 
-async def run_webapp_standalone() -> None:
-    await webapp_server.start()
+async def run_webapp_standalone(runtime: BotRuntime) -> None:
+    await runtime.webapp_server.start()
     log.info(
         "Running in standalone Mini App server mode on http://%s:%d",
-        WEBAPP_HOST,
-        WEBAPP_PORT,
+        runtime.webapp_host,
+        runtime.webapp_port,
     )
     stop_event = asyncio.Event()
-    await stop_event.wait()
+    try:
+        await stop_event.wait()
+    finally:
+        await runtime.webapp_server.stop()
+        await runtime.shutdown()
 
 
 def main():
@@ -1406,13 +1233,20 @@ def main():
         action="store_true",
         help="Start only the local Telegram Mini App HTTP server for browser debugging",
     )
+    parser.add_argument(
+        "--config",
+        default=SETTINGS_FILE,
+        help="Path to settings.yaml configuration file",
+    )
     args = parser.parse_args()
 
+    runtime = create_runtime(settings_path=args.config)
+
     if args.webapp_only:
-        asyncio.run(run_webapp_standalone())
+        asyncio.run(run_webapp_standalone(runtime))
         return
 
-    app = build_bot_application()
+    app = build_bot_application(runtime)
     log.info("Bot is up.")
     app.run_polling()
 

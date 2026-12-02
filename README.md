@@ -1,77 +1,72 @@
-# OpenWRT Control Bot & Serverless Telegram Mini Apps (TMA)
+# OpenWrt Control Bot & Serverless Telegram Mini App
 
-This project provides a **Telegram Bot** and **4 logical Telegram Mini Apps (WebApps)** to control and monitor OpenWRT routers, UniFi OS / Network Controller, AdGuard Home, and Wake-on-LAN hosts.
+Telegram Bot and static Telegram Mini App (`webapp/`) for managing and monitoring OpenWrt routers, AdGuard Home, UniFi OS / Network Controller, Wake-on-LAN hosts, TOMZN WiFi ATS (Source A/B + 3-phase smart breakers), EcoFlow Delta2, and DTEK Outage Tracker analytics.
 
-### 🔒 Zero-Endpoint Security Architecture (No Open Ports!)
-By default, **the router does not expose any HTTP/HTTPS port or tunnel to the internet**:
-1. **Static Frontend on GitHub Pages**: The [`webapp/`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/webapp/index.html) folder contains pure static HTML/CSS/JS (zero secrets or IPs) and is hosted on GitHub Pages via [`.github/workflows/deploy-pages.yml`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/.github/workflows/deploy-pages.yml).
-2. **State via Encrypted/Compressed URL Fragment (`#state=...`)**: When you open `/start` or tap `🔄 Обновить пульт`, the bot queries your routers and AdGuard over the local LAN, compresses a role-filtered snapshot (`gzip` + `base64url` via [`state_codec.py`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/state_codec.py)), and embeds it into the `#state=...` URL hash of the Reply Keyboard buttons.
-   * *Privacy Guarantee*: Browsers **never** send the `#fragment` part of a URL over HTTP — even GitHub Pages servers never see your router status or device names in logs.
-   * *Role Isolation*: Regular whitelisted users only receive Guest Wi-Fi and AdGuard status in their snapshot; admin metrics, client lists, and user lists are omitted.
-3. **Commands via `Telegram.WebApp.sendData()`**: When you click any button inside the Mini App, the app sends a signed message back through Telegram's native `WebApp.sendData` channel, which the bot receives over its standard outbound `getUpdates` long-polling connection, executes on the router, and replies with an updated state snapshot!
+## Architecture Overview
+
+1. **Outbound-Only by Default (`webapp.enabled: false`)**: The router does not expose any inbound HTTP/HTTPS port to the Internet.
+2. **Static Mini App Frontend (`webapp/`)**: Modular HTML/CSS/ES-module SPA (`webapp/index.html`, `webapp/styles.css`, `webapp/app.js`, `webapp/js/*.js`) deployed to GitHub Pages via [`.github/workflows/deploy-pages.yml`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/.github/workflows/deploy-pages.yml).
+3. **Compressed State Snapshots (`state_codec.py`)**: On `/start` or `🔄 Обновить пульт`, [`ControlPlane`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/control_plane.py) aggregates role-filtered live status (`admin` vs `user`) and [`state_codec.py`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/state_codec.py) encodes a budget-bounded snapshot token (`z.` gzip + base64url).
+4. **Encrypted Background Relay RPC (`rpc_bridge.py`)**: [`ServerlessRpcBridge`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/rpc_bridge.py) listens outbound on `ntfy.sh` for encrypted Mini App commands (`e1.` requests -> `e2.` gzip-compressed bounded `< 4 KB` replies) so clicks never close the Mini App or spam the Telegram chat.
+5. **Unified Control Plane (`control_plane.py`) & Optional Local Server (`webapp_server.py`)**: Both Serverless RPC and Local Server Mode (`python3 main.py --webapp-only`) share the same RBAC, validation, audit logging (`AUDIT`), and snapshot logic via [`ControlPlane`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/control_plane.py).
 
 ---
 
-## Logical Division of Telegram Mini Apps
+## Mini App Tabs
 
-The Mini App is logically divided into **4 specialized apps**, accessible directly from the bot's bottom Reply Keyboard:
+1. **🏠 Пульт (`home`)** *(Whitelisted `user` & `admin`)*
+   - **Питание дома (АВР)** ([`ats_client.py`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/ats_client.py)): TOMZN WiFi ATS (`Source A = DTEK` / `Source B = Управ. компания`), 3-phase voltage/current/power monitoring, and admin Telegram transition alerts.
+   - **EcoFlow Delta2** ([`ecoflow_client.py`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/ecoflow_client.py)): Battery SoC (main + extra battery), input/output watts, remaining time, and low-battery alerts via `go-ecoflow-exporter`.
+   - **Гостевой Wi-Fi**: Unified status and toggles across OpenWrt guest interfaces (`wifinet5`, `wifinet6`) and UniFi Guest WLANs.
+   - **AdGuard Home** ([`adguard_client.py`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/adguard_client.py)): DNS filtering status, pause timer (`10m`, `30m`, `60m`), and query statistics.
 
-1. 🏠 **Home Control App (`?app=home`) — «Домашний пульт»** *(All whitelisted users & admins)*
-   - **Guest Wi-Fi (OpenWRT & UniFi)**: Live status (`Enabled` / `Disabled`) across all OpenWRT routers (`wifinet5`, `wifinet6`) and UniFi Guest WLANs, SSID display, global toggle ("Enable All" / "Disable All"), and per-router / per-SSID toggles.
-   - **AdGuard Home**: Live protection status, real-time countdown timer when paused, DNS filtering statistics (total queries, blocked queries, block percentage, latency), and 1-tap pause buttons (`10m`, `30m`, `60m`).
+2. **📡 Сеть и WOL (`network`)** *(Admin only)*
+   - **Роутеры OpenWrt** ([`openwrt_client.py`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/openwrt_client.py)): Uptime, CPU load, RAM usage, online client count, and confirmed reboot.
+   - **Wake-on-LAN (WOL)**: Configured hosts with online/IP detection (via OpenWrt ARP/DHCP + UniFi telemetry) and 1-tap Magic Packet wake.
+   - **UniFi Controller** ([`unifi_client.py`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/unifi_client.py)): WLAN enable/disable toggles, AP/switch monitoring, status LED toggle, AP reboot, and PoE port power-cycling.
 
-2. 📡 **Network & Devices App (`?app=network`) — «Сеть и WOL»** *(Admins only)*
-   - **OpenWRT Router Monitoring**: CPU Load Average, RAM usage bar (`MB` and `%`), Uptime, router model & firmware version, and safe Router Reboot with confirmation dialog.
-   - **Wake-on-LAN (WOL)**: Configured hosts with live **Online / Offline** detection (via router ARP & DHCP tables) and 1-tap Magic Packet wake.
-   - **Connected Clients**: Searchable & filterable list of LAN/Wi-Fi devices (`hostname`, `IP`, `MAC`, `online` status).
+3. **⚡ ДТЕК (`dtek`)** *(Admin only, opt-in via `dtek.enabled: true`)*
+   - **SQLite WAL Analytics** ([`dtek_client.py`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/dtek_client.py)): Read-only stats for users, DAU/WAU, top commands/button clicks, popular queues, scraper cache status, and recent users.
 
-3. 🛜 **UniFi Controller App (`?app=unifi`) — «UniFi»** *(Admins only, when `unifi:` is configured)*
-   - **All UniFi Wi-Fi Networks (WLANs)**: View active client counts per SSID and toggle any Wi-Fi network on/off.
-   - **UniFi Devices (APs & Switches)**: Monitor model, firmware, IP, CPU/RAM load, uptime, connected clients, toggle status LED (`on` / `off` / `default`), restart APs, and power-cycle active PoE switch ports (`W` consumption display).
-   - **UniFi Active Clients**: Monitor signal quality (`dBm`), connected AP name, SSID, IP/MAC, with 1-tap **Kick (Reconnect)** and **Block MAC** actions.
-
-4. 🔐 **Access & System App (`?app=admin`) — «Доступ»** *(Admins only)*
-   - **Role-Based Access Control (RBAC)**: View all authorized users (`Admin` vs `User`), add new Telegram User IDs via an inline form, or revoke access in one tap.
+4. **🔐 Доступ (`admin`)** *(Admin only)*
+   - View your Telegram ID and manage authorized users in `whitelisted_users.txt` ([`auth.py`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/auth.py)).
 
 ---
 
 ## Setup & Deployment
 
-### Step 1: Publish Static Frontend to GitHub Pages
-1. Push this repository to GitHub.
-2. In your GitHub repository, go to **Settings → Pages → Build and deployment** and select **Source: GitHub Actions**.
-3. The included workflow [`.github/workflows/deploy-pages.yml`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/.github/workflows/deploy-pages.yml) will automatically publish `./webapp` to `https://<your-username>.github.io/<repo-name>/`.
+### Step 1: Publish Static Frontend
+Push the repository to GitHub and enable **Settings → Pages → Build and deployment → GitHub Actions** so `./webapp` deploys via [`.github/workflows/deploy-pages.yml`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/.github/workflows/deploy-pages.yml).
 
-### Step 2: Configure `settings.yaml` on OpenWRT
-Copy `settings.yaml.example` to `settings.yaml`:
+### Step 2: Configure `settings.yaml` (and optional `.env`)
+Copy [`settings.yaml.example`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/settings.yaml.example) to `settings.yaml` and set:
+- `bot_token` and `admin_user_ids`
+- `webapp.static_url` (your GitHub Pages / Cloudflare Pages URL)
+- `routers`, and optional sections `adguard`, `unifi`, `dtek` (`enabled: true`), `wake_on_lan_hosts`, `ats` (can also load `ATS_IP`, `ATS_LOCAL_KEY`, `WITNESS_*` from `.env`), `ecoflow`.
 
-```yaml
-bot_token: "YOUR_TELEGRAM_BOT_TOKEN"
-admin_user_ids: [123456789]        # Full admin access (Network, WOL, Reboot, Users)
+Keep secrets private (`chmod 600 settings.yaml .env`) and never commit them.
 
-webapp:
-  static_url: "https://<your-username>.github.io/<repo-name>/"
-  enabled: false                   # false = ZERO open ports on the router!
-
-routers:
-  main_router:
-    ip: "192.168.1.1"
-    username: "root"
-    password: "your-router-password"
-    guest_network_device: "wifinet5, wifinet6"
-```
-
-### Step 3: Run the Bot on OpenWRT
+### Step 3: Run on OpenWrt
 ```bash
 pip install -r requirements.txt
 python3 main.py
 ```
 
-*(Optional)* For local browser UI preview during development:
+Or install the provided `procd` service script from [`init/procd/telegram-bot-openwrt`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/init/procd/telegram-bot-openwrt).
+
+*(Optional local server / browser development mode)*:
 ```bash
 TMA_DEV_MODE=1 python3 main.py --webapp-only
 ```
 
-## License
+---
 
-This project is licensed under the MIT License.
+## Testing
+```bash
+python3 -m unittest discover -s tests -v
+# or with pytest:
+pytest -v
+```
+
+## License
+MIT License — see [`LICENSE`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/LICENSE).

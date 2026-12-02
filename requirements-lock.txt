@@ -1,0 +1,7 @@
+# Pinned dependency versions for CI and reproducible environments.
+python-telegram-bot==21.10
+requests==2.32.3
+urllib3==2.3.0
+PyYAML==6.0.2
+wakeonlan==3.1.0
+cryptography==44.0.1

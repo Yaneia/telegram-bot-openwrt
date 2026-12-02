@@ -5,7 +5,7 @@ admin_user_ids: []                            # Telegram user IDs with full admi
 # Default mode: 100% Serverless (ZERO open ports on the router!)
 # Host the static ./webapp folder on GitHub Pages / Cloudflare Pages and set static_url below.
 webapp:
-  static_url: "https://yaneia.github.io/telegram-bot-openwrt/"
+  static_url: "https://<your-username>.github.io/telegram-bot-openwrt/"
   enabled: false                              # Keep false so NO HTTP port is opened on the router
   chat_menu_enabled: false                    # false = hide legacy inline text menu in chat (use Mini Apps only)
   rpc_bridge: true                            # true = execute button clicks in background without closing Mini App or spamming chat
@@ -42,9 +42,9 @@ unifi:
   guest_wlan_names: []                        # Optional: e.g. ["Guest_WiFi"] so regular users can toggle it in Home app
 
 # Optional: DTEK Outage Bot (telegram_bot_dtek) SQLite analytics on the same router
-# Auto-discovers /opt/telegram_bot_dtek/data/bot.db if present on disk.
+# Set enabled: true to activate; auto-discovers /opt/telegram_bot_dtek/data/bot.db if db_path is empty.
 dtek:
-  enabled: true
+  enabled: false
   db_path: "/opt/telegram_bot_dtek/data/bot.db"
 
 wake_on_lan_hosts:

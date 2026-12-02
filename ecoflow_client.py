@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import logging
 import re
+import threading
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
@@ -114,28 +115,40 @@ class EcoflowClient:
 
     def __init__(self, cfg: EcoflowConfig):
         self.cfg = cfg
+        self._lock = threading.Lock()
         self._session = requests.Session()
         self._last_data: Optional[Dict[str, Any]] = None
         self._last_fetched_mono: float = 0.0
         self._bg_task: Optional[asyncio.Task] = None
         self._stop_event: Optional[asyncio.Event] = None
 
+    def close(self) -> None:
+        """Close the underlying HTTP session."""
+        with self._lock:
+            try:
+                self._session.close()
+            except Exception:
+                pass
+
     def fetch_sync(self, force: bool = False, max_age_sec: float = 10.0) -> Dict[str, Any]:
-        now_m = time.monotonic()
-        if (
-            not force
-            and self._last_data is not None
-            and (now_m - self._last_fetched_mono) <= max_age_sec
-        ):
-            return self._last_data
+        with self._lock:
+            now_m = time.monotonic()
+            if (
+                not force
+                and self._last_data is not None
+                and (now_m - self._last_fetched_mono) <= max_age_sec
+            ):
+                return dict(self._last_data)
 
-        try:
-            resp = self._session.get(self.cfg.metrics_url, timeout=self.cfg.timeout_sec)
-            resp.raise_for_status()
-        except requests.RequestException as exc:
-            raise EcoflowError(f"Нет связи с go-ecoflow-exporter ({self.cfg.metrics_url}): {exc}") from exc
+            try:
+                resp = self._session.get(self.cfg.metrics_url, timeout=self.cfg.timeout_sec)
+                resp.raise_for_status()
+            except requests.RequestException as exc:
+                raise EcoflowError(f"Нет связи с go-ecoflow-exporter ({self.cfg.metrics_url}): {exc}") from exc
 
-        metrics = parse_prometheus_metrics(resp.text, device_sn=self.cfg.device_sn)
+            raw_text = resp.text
+
+        metrics = parse_prometheus_metrics(raw_text, device_sn=self.cfg.device_sn)
         if not metrics:
             raise EcoflowError("go-ecoflow-exporter вернул пустые метрики (ожидается подключение к EcoFlow)")
 
@@ -232,9 +245,10 @@ class EcoflowClient:
             "state": state,
             "checked_ts": int(time.time()),
         }
-        self._last_data = data
-        self._last_fetched_mono = time.monotonic()
-        return data
+        with self._lock:
+            self._last_data = data
+            self._last_fetched_mono = time.monotonic()
+            return dict(data)
 
     def get_miniapp_snapshot(self, force: bool = False) -> Dict[str, Any]:
         try:

@@ -93,6 +93,7 @@ class DtekClient:
 
         # Strategy 1: Standard connection with PRAGMA query_only = ON
         # (Works reliably with WAL databases even if -shm hasn't been created yet)
+        conn: Optional[sqlite3.Connection] = None
         try:
             conn = sqlite3.connect(abs_path, timeout=3.0)
             conn.row_factory = sqlite3.Row
@@ -101,8 +102,14 @@ class DtekClient:
             return conn
         except Exception as e:
             last_err = e
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
         # Strategy 2: URI mode=ro
+        conn = None
         try:
             uri = f"file:{abs_path}?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=3.0)
@@ -111,8 +118,14 @@ class DtekClient:
             return conn
         except Exception as e:
             last_err = e
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
         # Strategy 3: URI immutable=1 (works even on read-only / container dirs where -shm cannot be created)
+        conn = None
         try:
             uri = f"file:{abs_path}?immutable=1"
             conn = sqlite3.connect(uri, uri=True, timeout=3.0)
@@ -121,6 +134,11 @@ class DtekClient:
             return conn
         except Exception as e:
             last_err = e
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
         raise DtekError(f"Не удалось открыть SQLite ({abs_path}): {last_err}")
 
@@ -484,18 +502,21 @@ class DtekClient:
                         f"SELECT {', '.join(sel)} FROM users ORDER BY {order_col} DESC LIMIT 25;"
                     ).fetchall()
                     for ur in u_rows:
-                        uid = int(ur["user_id"])
-                        c_info = user_clicks_map.get(uid, {})
-                        recent_users.append({
-                            "user_id": uid,
-                            "username": str(ur["username"] or ""),
-                            "first_name": str(ur["first_name"] or ""),
-                            "active": bool(ur["is_active"]) if ur["is_active"] is not None else True,
-                            "updated_at": str(c_info.get("last_seen") or ur["updated_at"] or ur["created_at"] or ""),
-                            "slots": slots_by_user.get(uid, []),
-                            "clicks_total": int(c_info.get("clicks_total", 0)),
-                            "clicks_24h": int(c_info.get("clicks_24h", 0)),
-                        })
+                        try:
+                            uid = int(ur["user_id"])
+                            c_info = user_clicks_map.get(uid, {})
+                            recent_users.append({
+                                "user_id": uid,
+                                "username": str(ur["username"] or ""),
+                                "first_name": str(ur["first_name"] or ""),
+                                "active": bool(ur["is_active"]) if ur["is_active"] is not None else True,
+                                "updated_at": str(c_info.get("last_seen") or ur["updated_at"] or ur["created_at"] or ""),
+                                "slots": slots_by_user.get(uid, []),
+                                "clicks_total": int(c_info.get("clicks_total", 0)),
+                                "clicks_24h": int(c_info.get("clicks_24h", 0)),
+                            })
+                        except (ValueError, TypeError, KeyError) as row_exc:
+                            log.debug("DTEK skipping malformed user row: %s", row_exc)
                     if has_usage_events:
                         recent_users.sort(
                             key=lambda u: (u["clicks_24h"], u["clicks_total"], u["updated_at"]),

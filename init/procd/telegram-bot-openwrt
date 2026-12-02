@@ -6,16 +6,19 @@ STOP=10
 
 USE_PROCD=1
 
+APP_DIR="/root/telegram-bot-openwrt"
+
 start_service() {
     procd_open_instance
-    procd_set_param command /usr/bin/python3 /root/telegram-bot-openwrt/main.py
-    procd_set_param respawn  # Ensures the service restarts if it crashes
+    procd_set_param command /usr/bin/python3 "$APP_DIR/main.py"
+    procd_set_param workdir "$APP_DIR"
+    procd_set_param file "$APP_DIR/settings.yaml"
+    procd_set_param respawn "${respawn_threshold:-3600}" "${respawn_timeout:-10}" "${respawn_retry:-0}"
     procd_set_param stdout 1 # Redirect stdout to log
     procd_set_param stderr 1 # Redirect stderr to log
     procd_close_instance
 }
 
 stop_service() {
-    # procd will automatically handle service termination, so this can be left empty
     return 0
 }
