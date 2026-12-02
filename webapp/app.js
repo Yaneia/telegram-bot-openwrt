@@ -205,7 +205,11 @@ function bindStaticEvents() {
     if (!uid) return;
     if (state.serverless) {
       input.value = "";
-      sendServerlessCommand({ action: "user_add", user_id: Number(uid) });
+      sendServerlessCommand({
+        action: "user_add",
+        target_user_id: Number(uid),
+        user_id: Number(uid),
+      });
       return;
     }
     haptic("medium");

@@ -13,7 +13,7 @@ from wakeonlan import send_magic_packet
 
 from adguard_client import AdGuardClient, AdGuardConfig, AdGuardError
 from ats_client import AtsClient, build_ats_config_from_settings_or_env
-from auth import AccessManager
+from auth import AccessManager, verify_telegram_init_data
 from codec_utils import audit_log, b64url_decode, parse_int
 from control_plane import ControlPlane
 from dtek_client import DtekClient, DtekConfig
@@ -84,11 +84,20 @@ class BotRuntime:
     webapp_dev_user_id: Optional[int]
     chat_menu_enabled: bool
     rpc_bridge_enabled: bool
-    rpc_creds: Optional[Dict[str, str]]
+    rpc_creds: Optional[Dict[str, Any]]
     executor: ThreadPoolExecutor
     control_plane: ControlPlane
     webapp_server: WebAppServer
     rpc_bridge: Optional[ServerlessRpcBridge] = None
+
+    def get_user_rpc_creds(self, user_id: int) -> Optional[Dict[str, Any]]:
+        if not self.rpc_bridge_enabled or not self.access_manager.is_authorized(user_id):
+            return None
+        return derive_rpc_credentials(
+            self.bot_token,
+            user_id=user_id,
+            epoch=self.access_manager.get_user_epoch(user_id),
+        )
 
     async def run_blocking(self, func, *args, **kwargs):
         return await self.control_plane.run_blocking(func, *args, **kwargs)
@@ -116,10 +125,29 @@ class BotRuntime:
         }
 
     async def handle_rpc_request(self, req_data: Dict[str, Any]) -> Dict[str, Any]:
-        """Handle background RPC requests from the Mini App."""
-        user_id = parse_int(req_data.get("user_id"), min_val=1) or 0
+        """Handle background RPC requests from the Mini App with strict identity binding."""
+        user_id = parse_int(req_data.get("_auth_user_id"), min_val=1) or 0
         if not self.access_manager.is_authorized(user_id):
-            return {"ok": False, "error": "Нет доступа."}
+            return {"ok": False, "status_code": 403, "error": "⛔ Нет доступа."}
+
+        raw_init_data = str(req_data.get("init_data") or "").strip()
+        if raw_init_data:
+            tg_user = verify_telegram_init_data(raw_init_data, self.bot_token)
+            tg_uid = parse_int((tg_user or {}).get("id"), min_val=1) if tg_user else None
+            if tg_uid != user_id:
+                audit_log(
+                    user_id,
+                    self.access_manager.get_role(user_id),
+                    "rpc",
+                    str(req_data.get("action") or "unknown"),
+                    "init_data_mismatch",
+                    "denied",
+                )
+                return {
+                    "ok": False,
+                    "status_code": 403,
+                    "error": "⛔ Ошибка проверки подписи Telegram initData.",
+                }
 
         action = str(req_data.get("action") or "")
         first_name = str(req_data.get("first_name") or "")
@@ -128,6 +156,14 @@ class BotRuntime:
         msg = ""
         if action and action != "get_state":
             res = await self.control_plane.execute_command(user_id, req_data, source="rpc")
+            if not res.get("ok", True):
+                return {
+                    "ok": False,
+                    "status_code": res.get("status_code", 400),
+                    "error": str(
+                        res.get("error") or res.get("message") or "Ошибка выполнения команды"
+                    ),
+                }
             msg = res.get("message", "")
 
         home_actions = {"wifi_toggle", "adguard_toggle", "ats_check", "ecoflow_check"}
@@ -275,7 +311,15 @@ def create_runtime(
         webapp_cfg.get("chat_menu_enabled", settings.get("chat_menu_enabled", False))
     )
     rpc_bridge_enabled = bool(webapp_cfg.get("rpc_bridge", True))
-    rpc_creds = derive_rpc_credentials(bot_token) if rpc_bridge_enabled else None
+
+    def _rpc_creds_for_user(uid: int) -> Optional[Dict[str, Any]]:
+        if not rpc_bridge_enabled or not access_manager.is_authorized(uid):
+            return None
+        return derive_rpc_credentials(
+            bot_token,
+            user_id=uid,
+            epoch=access_manager.get_user_epoch(uid),
+        )
 
     router_clients: Dict[str, OpenWrtClient] = {
         name: OpenWrtClient(
@@ -302,7 +346,7 @@ def create_runtime(
         dtek=dtek,
         ats=ats,
         ecoflow=ecoflow,
-        rpc_creds=rpc_creds,
+        rpc_creds_provider=_rpc_creds_for_user,
     )
     webapp_server = WebAppServer(
         bot_token=bot_token,
@@ -345,7 +389,7 @@ def create_runtime(
         webapp_dev_user_id=webapp_dev_user_id,
         chat_menu_enabled=chat_menu_enabled,
         rpc_bridge_enabled=rpc_bridge_enabled,
-        rpc_creds=rpc_creds,
+        rpc_creds=None,
         executor=executor,
         control_plane=control_plane,
         webapp_server=webapp_server,
@@ -1162,6 +1206,7 @@ def build_bot_application(runtime: BotRuntime):
                 bot_token=runtime.bot_token,
                 loop=asyncio.get_running_loop(),
                 handle_rpc_async=runtime.handle_rpc_request,
+                access_manager=runtime.access_manager,
             )
             runtime.rpc_bridge.start()
         if runtime.ats is not None and runtime.ats.cfg.enabled:

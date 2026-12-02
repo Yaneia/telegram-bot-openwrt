@@ -64,7 +64,11 @@ export function renderAdmin() {
       );
       if (!ok) return;
       if (state.serverless) {
-        sendServerlessCommand({ action: "user_remove", user_id: Number(uid) });
+        sendServerlessCommand({
+          action: "user_remove",
+          target_user_id: Number(uid),
+          user_id: Number(uid),
+        });
         return;
       }
       haptic("medium");

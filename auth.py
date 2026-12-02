@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import json
 import os
+import threading
 import time
 from dataclasses import dataclass
 from typing import Dict, Any, Optional, Set, List
@@ -42,10 +43,24 @@ class AccessManager:
     between the Telegram Bot and the Telegram Mini App API.
     """
 
-    def __init__(self, whitelist_file: str, admin_user_ids: Set[int]):
+    def __init__(
+        self,
+        whitelist_file: str,
+        admin_user_ids: Set[int],
+        epochs_file: Optional[str] = None,
+    ):
+        self._lock = threading.RLock()
         self.whitelist_file = whitelist_file
+        abs_wl = os.path.abspath(whitelist_file)
+        if epochs_file is not None:
+            self.epochs_file = epochs_file
+        elif os.path.basename(abs_wl) == "whitelisted_users.txt":
+            self.epochs_file = os.path.join(os.path.dirname(abs_wl), "rpc_epochs.json")
+        else:
+            self.epochs_file = f"{abs_wl}.epochs.json"
         self.admin_user_ids: Set[int] = set(admin_user_ids)
         self.whitelisted_users: Set[int] = self._load_whitelist()
+        self.user_epochs: Dict[int, int] = self._load_epochs()
 
     def _load_whitelist(self) -> Set[int]:
         if not os.path.exists(self.whitelist_file):
@@ -53,22 +68,73 @@ class AccessManager:
         with open(self.whitelist_file, "r", encoding="utf-8") as f:
             return {int(line.strip()) for line in f if line.strip().isdigit()}
 
+    def _load_epochs(self) -> Dict[int, int]:
+        if not self.epochs_file or not os.path.exists(self.epochs_file):
+            return {}
+        try:
+            with open(self.epochs_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {
+            int(k): int(v)
+            for k, v in data.items()
+            if str(k).isdigit() and isinstance(v, int) and not isinstance(v, bool) and v > 0
+        }
+
+    def _save_epochs(self) -> None:
+        if not self.epochs_file:
+            return
+        payload = {
+            str(uid): ep
+            for uid, ep in sorted(self.user_epochs.items())
+            if ep > 0
+        }
+        tmp_path = f"{self.epochs_file}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, separators=(",", ":"), sort_keys=True)
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, self.epochs_file)
+
     def save_whitelist(self) -> None:
-        with open(self.whitelist_file, "w", encoding="utf-8") as f:
-            for uid in sorted(self.whitelisted_users):
-                f.write(f"{uid}\n")
+        with self._lock:
+            with open(self.whitelist_file, "w", encoding="utf-8") as f:
+                for uid in sorted(self.whitelisted_users):
+                    f.write(f"{uid}\n")
 
     def reload(self) -> None:
-        self.whitelisted_users = self._load_whitelist()
+        with self._lock:
+            self.whitelisted_users = self._load_whitelist()
+            self.user_epochs = self._load_epochs()
+
+    def get_user_epoch(self, user_id: Optional[int]) -> int:
+        if user_id is None:
+            return 0
+        with self._lock:
+            return int(self.user_epochs.get(int(user_id), 0))
+
+    def bump_user_epoch(self, user_id: int) -> int:
+        with self._lock:
+            uid = int(user_id)
+            new_epoch = int(self.user_epochs.get(uid, 0)) + 1
+            self.user_epochs[uid] = new_epoch
+            self._save_epochs()
+            return new_epoch
 
     def get_role(self, user_id: Optional[int]) -> str:
         if user_id is None:
             return "unauthorized"
-        if user_id in self.admin_user_ids:
-            return "admin"
-        if user_id in self.whitelisted_users:
-            return "user"
-        return "unauthorized"
+        with self._lock:
+            if user_id in self.admin_user_ids:
+                return "admin"
+            if user_id in self.whitelisted_users:
+                return "user"
+            return "unauthorized"
 
     def is_authorized(self, user_id: Optional[int]) -> bool:
         return self.get_role(user_id) in ("admin", "user")
@@ -77,29 +143,33 @@ class AccessManager:
         return self.get_role(user_id) == "admin"
 
     def add_user(self, user_id: int) -> bool:
-        already = user_id in self.whitelisted_users
-        self.whitelisted_users.add(user_id)
-        self.save_whitelist()
-        return not already
+        with self._lock:
+            already = user_id in self.whitelisted_users
+            self.whitelisted_users.add(user_id)
+            self.save_whitelist()
+            return not already
 
     def remove_user(self, user_id: int) -> bool:
-        if user_id in self.whitelisted_users:
-            self.whitelisted_users.remove(user_id)
-            self.save_whitelist()
-            return True
-        return False
+        with self._lock:
+            if user_id in self.whitelisted_users:
+                self.whitelisted_users.remove(user_id)
+                self.save_whitelist()
+                self.bump_user_epoch(user_id)
+                return True
+            return False
 
     def list_users(self) -> List[Dict[str, Any]]:
-        all_ids = sorted(self.whitelisted_users | self.admin_user_ids)
-        return [
-            {
-                "user_id": uid,
-                "role": "admin" if uid in self.admin_user_ids else "user",
-                "in_whitelist_file": uid in self.whitelisted_users,
-                "is_config_admin": uid in self.admin_user_ids,
-            }
-            for uid in all_ids
-        ]
+        with self._lock:
+            all_ids = sorted(self.whitelisted_users | self.admin_user_ids)
+            return [
+                {
+                    "user_id": uid,
+                    "role": "admin" if uid in self.admin_user_ids else "user",
+                    "in_whitelist_file": uid in self.whitelisted_users,
+                    "is_config_admin": uid in self.admin_user_ids,
+                }
+                for uid in all_ids
+            ]
 
 
 def verify_telegram_init_data(

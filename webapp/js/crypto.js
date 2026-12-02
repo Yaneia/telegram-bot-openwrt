@@ -126,6 +126,19 @@ export async function sha256Bytes(uint8Arr) {
   return new Uint8Array(hashBuf);
 }
 
+export async function hmacSha256Bytes(keyStr, dataBytes) {
+  const enc = new TextEncoder();
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(keyStr),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sigBuf = await crypto.subtle.sign("HMAC", cryptoKey, dataBytes);
+  return new Uint8Array(sigBuf);
+}
+
 export function bytesToHex(bytes) {
   let hex = "";
   for (let i = 0; i < bytes.length; i++) {
@@ -150,20 +163,24 @@ export async function xorKeystream(dataBytes, keyStr, nonceStr) {
   return out;
 }
 
-export async function encryptRpcPacket(innerText, keyStr) {
+export async function encryptRpcPacket(innerText, keyStr, uid) {
+  const cleanUid = Math.trunc(Number(uid));
+  if (!Number.isFinite(cleanUid) || cleanUid <= 0) {
+    throw new Error("Missing RPC user ID");
+  }
   const rand = new Uint8Array(8);
   crypto.getRandomValues(rand);
   const nonceStr = bytesToHex(rand);
   const enc = new TextEncoder();
   const plainBytes = enc.encode(innerText);
   const cipherBytes = await xorKeystream(plainBytes, keyStr, nonceStr);
-  const prefixBytes = enc.encode(`${keyStr}:${nonceStr}:mac:`);
+  const prefixBytes = enc.encode(`${keyStr}:${cleanUid}:${nonceStr}:mac:`);
   const macInput = new Uint8Array(prefixBytes.length + cipherBytes.length);
   macInput.set(prefixBytes, 0);
   macInput.set(cipherBytes, prefixBytes.length);
-  const macHash = await sha256Bytes(macInput);
-  const macHex = bytesToHex(macHash).slice(0, 24);
-  return `e1.${nonceStr}.${macHex}.${uint8ArrayToBase64Url(cipherBytes)}`;
+  const macBytes = await hmacSha256Bytes(keyStr, macInput);
+  const macHex = bytesToHex(macBytes).slice(0, 32);
+  return `u2.${cleanUid}.${nonceStr}.${macHex}.${uint8ArrayToBase64Url(cipherBytes)}`;
 }
 
 export async function decodeRpcReplyPacket(packet, keyStr) {

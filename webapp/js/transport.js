@@ -118,6 +118,14 @@ export async function executeRpcCommand(cmdPayload, options = {}) {
     return false;
   }
   const silent = Boolean(options.silent);
+  const rpcUid = Number((state.rpc && state.rpc.uid) || 0);
+  if (!rpcUid || String(state.rpc.key || "").length < 64) {
+    if (!silent) {
+      showToast("🔑 Ключ пульта обновлён — нажмите «🔄 Обновить пульт» в чате бота");
+    }
+    return false;
+  }
+
   const mySeq = ++rpcSeqCounter;
   if (!silent || (cmdPayload && cmdPayload.action !== "get_state")) {
     latestMutationSeq = mySeq;
@@ -142,14 +150,15 @@ export async function executeRpcCommand(cmdPayload, options = {}) {
       v: 2,
       req_id: reqId,
       ts: Math.floor(Date.now() / 1000),
-      user_id: state.user ? state.user.user_id : 0,
       first_name: state.user ? state.user.first_name || "" : "",
       username: state.user ? state.user.username || "" : "",
+      init_data: tg && tg.initData ? String(tg.initData) : "",
     });
 
     const encryptedReq = await encryptRpcPacket(
       JSON.stringify(fullReq),
-      state.rpc.key
+      state.rpc.key,
+      rpcUid
     );
 
     const replyPromise = waitForRpcReply(relayBase, resTopic, 18000, abortRef);

@@ -1,7 +1,7 @@
 import asyncio
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from wakeonlan import send_magic_packet
 
@@ -35,7 +35,8 @@ class ControlPlane:
         dtek: Optional[DtekClient] = None,
         ats: Optional[AtsClient] = None,
         ecoflow: Optional[EcoflowClient] = None,
-        rpc_creds: Optional[Dict[str, str]] = None,
+        rpc_creds: Optional[Dict[str, Any]] = None,
+        rpc_creds_provider: Optional[Callable[[int], Optional[Dict[str, Any]]]] = None,
     ):
         self.access = access
         self.router_clients = router_clients or {}
@@ -49,6 +50,7 @@ class ControlPlane:
         self.ats = ats
         self.ecoflow = ecoflow
         self.rpc_creds = rpc_creds
+        self.rpc_creds_provider = rpc_creds_provider
 
     async def run_blocking(self, func, *args, **kwargs):
         loop = asyncio.get_running_loop()
@@ -314,8 +316,14 @@ class ControlPlane:
         if not is_authorized:
             return snapshot
 
-        if include_rpc and self.rpc_creds:
-            snapshot["rpc"] = self.rpc_creds
+        if include_rpc:
+            user_rpc = (
+                self.rpc_creds_provider(user_id)
+                if self.rpc_creds_provider is not None
+                else self.rpc_creds
+            )
+            if user_rpc:
+                snapshot["rpc"] = user_rpc
         if scope:
             snapshot["scope"] = scope
 
@@ -586,7 +594,12 @@ class ControlPlane:
 
         # 5. Whitelist User Add / Remove
         if action == "user_add":
-            target_uid = parse_int(payload.get("user_id"), min_val=1)
+            raw_target = (
+                payload.get("target_user_id")
+                if payload.get("target_user_id") is not None
+                else payload.get("user_id")
+            )
+            target_uid = parse_int(raw_target, min_val=1)
             if target_uid is None:
                 return _err(400, "⚠️ Некорректный Telegram ID.")
             self.access.add_user(target_uid)
@@ -594,7 +607,12 @@ class ControlPlane:
             return _ok(f"✅ Пользователь {target_uid} добавлен в белый список.", users=self.access.list_users())
 
         if action == "user_remove":
-            target_uid = parse_int(payload.get("user_id"), min_val=1)
+            raw_target = (
+                payload.get("target_user_id")
+                if payload.get("target_user_id") is not None
+                else payload.get("user_id")
+            )
+            target_uid = parse_int(raw_target, min_val=1)
             if target_uid is None:
                 return _err(400, "⚠️ Некорректный Telegram ID.")
             if target_uid in self.access.admin_user_ids and target_uid not in self.access.whitelisted_users:

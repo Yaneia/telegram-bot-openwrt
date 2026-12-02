@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import json
 import os
 import sqlite3
@@ -7,6 +9,7 @@ import time
 import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlencode
 
 from tests._stubs import install_missing_stubs
 
@@ -20,6 +23,8 @@ from control_plane import ControlPlane
 from dtek_client import DtekClient, DtekConfig
 from ecoflow_client import EcoflowClient, EcoflowConfig
 from openwrt_client import OpenWrtClient, OpenWrtError, RouterConfig
+from rpc_bridge import decrypt_user_rpc_request, derive_user_rpc_key, encrypt_user_rpc_request
+from state_codec import decode_state_token
 from unifi_client import UniFiClient, UniFiConfig, UniFiError
 from webapp_server import WebAppServer
 
@@ -219,7 +224,10 @@ class TestControlPlaneWebAppAndRuntime(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         self.executor.shutdown(wait=False)
-        os.unlink(self.tf.name)
+        if os.path.exists(self.tf.name):
+            os.unlink(self.tf.name)
+        if os.path.exists(self.access.epochs_file):
+            os.unlink(self.access.epochs_file)
 
     async def test_snapshot_isolates_exploding_clients_and_omits_dead_clients(self):
         snap = await self.cp.build_snapshot(user_id=1001, first_name="Admin")
@@ -289,6 +297,124 @@ class TestControlPlaneWebAppAndRuntime(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNotNone(rt_dtek.dtek)
         await rt_dtek.shutdown()
+
+    async def test_sec01_rpc_identity_binding_init_data_and_token_budget(self):
+        bot_token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
+        rt = bot_main.create_runtime(
+            settings_path=os.path.join(os.path.dirname(__file__), "nonexistent_settings.yaml"),
+            whitelist_path=self.tf.name,
+            settings_data={
+                "bot_token": bot_token,
+                "admin_user_ids": [1001],
+                "routers": {"davinci": {"ip": "10.0.0.1", "password": "pw"}},
+            },
+        )
+        fake_router = _FakeRouter()
+        rt.router_clients["davinci"] = fake_router
+        rt.control_plane.router_clients["davinci"] = fake_router
+
+        try:
+            # 1. Privilege escalation via client JSON user_id is blocked
+            esc_res = await rt.handle_rpc_request(
+                {
+                    "_auth_user_id": 2002,
+                    "user_id": 1001,
+                    "action": "router_reboot",
+                    "router": "davinci",
+                }
+            )
+            self.assertFalse(esc_res["ok"])
+            self.assertEqual(esc_res["status_code"], 403)
+            self.assertFalse(fake_router.rebooted)
+
+            # 2. Missing _auth_user_id (even with admin user_id) is blocked
+            unauth_res = await rt.handle_rpc_request(
+                {"user_id": 1001, "action": "get_state"}
+            )
+            self.assertFalse(unauth_res["ok"])
+            self.assertEqual(unauth_res["status_code"], 403)
+
+            # 3. Valid Telegram initData binds to 2002; mismatch or tampering is rejected
+            def _make_init_data(uid: int) -> str:
+                fields = {
+                    "auth_date": str(int(time.time())),
+                    "user": json.dumps({"id": uid, "first_name": "User"}, separators=(",", ":")),
+                }
+                dcs = "\n".join(f"{k}={v}" for k, v in sorted(fields.items()))
+                secret = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+                fields["hash"] = hmac.new(secret, dcs.encode("utf-8"), hashlib.sha256).hexdigest()
+                return urlencode(fields)
+
+            valid_2002_init = _make_init_data(2002)
+            ok_init = await rt.handle_rpc_request(
+                {"_auth_user_id": 2002, "action": "get_state", "init_data": valid_2002_init}
+            )
+            self.assertTrue(ok_init["ok"])
+
+            mismatch_init = await rt.handle_rpc_request(
+                {"_auth_user_id": 1001, "action": "get_state", "init_data": valid_2002_init}
+            )
+            self.assertFalse(mismatch_init["ok"])
+            self.assertEqual(mismatch_init["status_code"], 403)
+
+            tampered_init = await rt.handle_rpc_request(
+                {"_auth_user_id": 2002, "action": "get_state", "init_data": valid_2002_init + "x"}
+            )
+            self.assertFalse(tampered_init["ok"])
+            self.assertEqual(tampered_init["status_code"], 403)
+
+            # Empty init_data (ReplyKeyboard SimpleWebView) succeeds via authenticated u2. uid
+            empty_init = await rt.handle_rpc_request(
+                {"_auth_user_id": 2002, "action": "get_state", "init_data": ""}
+            )
+            self.assertTrue(empty_init["ok"])
+
+            # 4. Admin adds 3003 -> removes 3003 (revokes epoch=0 key even if re-added)
+            add_res = await rt.handle_rpc_request(
+                {"_auth_user_id": 1001, "action": "user_add", "user_id": 3003}
+            )
+            self.assertTrue(add_res["ok"])
+            key_3003_ep0 = derive_user_rpc_key(bot_token, 3003, epoch=rt.access_manager.get_user_epoch(3003))
+            pkt_3003_ep0 = encrypt_user_rpc_request('{"action":"get_state"}', 3003, key_3003_ep0)
+
+            rem_res = await rt.handle_rpc_request(
+                {"_auth_user_id": 1001, "action": "user_remove", "user_id": 3003}
+            )
+            self.assertTrue(rem_res["ok"])
+            rt.access_manager.add_user(3003)
+            self.assertEqual(rt.access_manager.get_user_epoch(3003), 1)
+            self.assertIsNone(
+                decrypt_user_rpc_request(
+                    pkt_3003_ep0,
+                    lambda uid: (
+                        derive_user_rpc_key(bot_token, uid, rt.access_manager.get_user_epoch(uid))
+                        if rt.access_manager.is_authorized(uid)
+                        else None
+                    ),
+                )
+            )
+
+            # 5. Per-user combined URL tokens fit within 1950 chars and carry distinct user keys
+            toks_admin = await rt.build_user_state_tokens(
+                types.SimpleNamespace(id=1001, first_name="Admin", last_name="", username="adm"),
+                bot_username="testbot",
+                max_per_button_len=1950,
+            )
+            toks_user = await rt.build_user_state_tokens(
+                types.SimpleNamespace(id=2002, first_name="User", last_name="", username="usr"),
+                bot_username="testbot",
+                max_per_button_len=1950,
+            )
+            self.assertLessEqual(len(toks_admin["combined"]), 1950)
+            self.assertLessEqual(len(toks_user["combined"]), 1950)
+            snap_admin = decode_state_token(toks_admin["combined"])
+            snap_user = decode_state_token(toks_user["combined"])
+            self.assertEqual(snap_admin["rpc"]["uid"], 1001)
+            self.assertEqual(snap_user["rpc"]["uid"], 2002)
+            self.assertEqual(len(snap_admin["rpc"]["key"]), 64)
+            self.assertNotEqual(snap_admin["rpc"]["key"], snap_user["rpc"]["key"])
+        finally:
+            await rt.shutdown()
 
 
 if __name__ == "__main__":

@@ -8,11 +8,12 @@ import logging
 import os
 import threading
 import time
-from typing import Dict, Any, Callable, Awaitable, Optional
+from typing import Dict, Any, Callable, Awaitable, Optional, Tuple
 
 import requests
 import urllib3
 
+from auth import AccessManager
 from codec_utils import b64url_decode, b64url_encode, parse_int
 from state_codec import encode_state_token
 
@@ -24,21 +25,41 @@ DEFAULT_RELAY_BASE = "https://ntfy.sh"
 MAX_RPC_REPLY_BYTES = 3900
 
 
-def derive_rpc_credentials(bot_token: str) -> Dict[str, str]:
-    """
-    Derive a deterministic private request topic and encryption key from BOT_TOKEN.
-    Passed inside the encrypted #state snapshot to authorized Mini App users.
-    """
-    req_topic = (
+def derive_rpc_topic(bot_token: str) -> str:
+    """Derive deterministic ntfy.sh request topic from BOT_TOKEN."""
+    return (
         "owrt_q_"
         + hmac.new(bot_token.encode("utf-8"), b"tma-rpc-topic-v1", hashlib.sha256).hexdigest()[:16]
     )
-    rpc_key = hmac.new(
-        bot_token.encode("utf-8"), b"tma-rpc-key-v1", hashlib.sha256
-    ).hexdigest()[:20]
+
+
+def derive_user_rpc_key(bot_token: str, user_id: int, epoch: int = 0) -> str:
+    """Derive a per-user 256-bit (64 hex chars) HMAC-SHA256 RPC key."""
+    uid = parse_int(user_id, min_val=1)
+    if uid is None:
+        raise ValueError("user_id must be a positive integer")
+    ep = int(epoch)
+    if ep < 0:
+        raise ValueError("epoch must be non-negative")
+    return hmac.new(
+        bot_token.encode("utf-8"),
+        f"tma-rpc-user-v2:{uid}:{ep}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def derive_rpc_credentials(bot_token: str, user_id: int, epoch: int = 0) -> Dict[str, Any]:
+    """
+    Derive RPC topic and per-user 256-bit encryption key from BOT_TOKEN + user_id + epoch.
+    Passed inside the user-specific #state snapshot to an authorized Mini App user.
+    """
+    uid = parse_int(user_id, min_val=1)
+    if uid is None:
+        raise ValueError("user_id must be a positive integer")
     return {
-        "topic": req_topic,
-        "key": rpc_key,
+        "topic": derive_rpc_topic(bot_token),
+        "uid": uid,
+        "key": derive_user_rpc_key(bot_token, uid, epoch=epoch),
     }
 
 
@@ -53,6 +74,60 @@ def _xor_keystream(data: bytes, key_str: str, nonce_str: str) -> bytes:
         for j in range(start, end):
             out[j] = data[j] ^ ks[j - start]
     return bytes(out)
+
+
+def encrypt_user_rpc_request(inner_text: str, user_id: int, user_key: str) -> str:
+    """
+    Encrypt and authenticate an outgoing RPC request as 'u2.<uid>.<nonce>.<mac>.<b64url>'.
+    Uses XOR-SHA256 keystream + HMAC-SHA256 (32 hex chars) keyed with the per-user key.
+    """
+    uid = parse_int(user_id, min_val=1)
+    if uid is None or not user_key:
+        raise ValueError("Valid user_id and user_key are required")
+    nonce_str = os.urandom(8).hex()
+    plain_bytes = inner_text.encode("utf-8")
+    cipher_bytes = _xor_keystream(plain_bytes, user_key, nonce_str)
+    mac_prefix = f"{user_key}:{uid}:{nonce_str}:mac:".encode("ascii")
+    mac_hex = hmac.new(
+        user_key.encode("utf-8"),
+        mac_prefix + cipher_bytes,
+        hashlib.sha256,
+    ).hexdigest()[:32]
+    return f"u2.{uid}.{nonce_str}.{mac_hex}.{b64url_encode(cipher_bytes)}"
+
+
+def decrypt_user_rpc_request(
+    packet: str,
+    resolve_user_key: Callable[[int], Optional[str]],
+) -> Optional[Tuple[int, str]]:
+    """
+    Verify HMAC-SHA256 and decrypt a 'u2.<uid>.<nonce>.<mac>.<b64url>' RPC request packet.
+    Returns (authenticated_uid, plaintext_str) or None if unauthorized/tampered.
+    """
+    try:
+        parts = packet.strip().split(".")
+        if len(parts) != 5 or parts[0] != "u2":
+            return None
+        _, raw_uid, nonce_str, mac_hex, b64_cipher = parts
+        uid = parse_int(raw_uid, min_val=1)
+        if uid is None or not nonce_str or len(mac_hex) != 32:
+            return None
+        user_key = resolve_user_key(uid)
+        if not user_key:
+            return None
+        cipher_bytes = b64url_decode(b64_cipher)
+        mac_prefix = f"{user_key}:{uid}:{nonce_str}:mac:".encode("ascii")
+        expected_mac = hmac.new(
+            user_key.encode("utf-8"),
+            mac_prefix + cipher_bytes,
+            hashlib.sha256,
+        ).hexdigest()[:32]
+        if not hmac.compare_digest(mac_hex.lower(), expected_mac):
+            return None
+        plain_bytes = _xor_keystream(cipher_bytes, user_key, nonce_str)
+        return uid, plain_bytes.decode("utf-8")
+    except Exception:
+        return None
 
 
 def encrypt_rpc_packet(inner_text: str, key_str: str) -> str:
@@ -232,14 +307,29 @@ class ServerlessRpcBridge:
         loop: asyncio.AbstractEventLoop,
         handle_rpc_async: Optional[Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
         handle_rpc_Async: Optional[Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]] = None,
+        access_manager: Optional[AccessManager] = None,
+        resolve_user_key: Optional[Callable[[int], Optional[str]]] = None,
+        relay_base: str = DEFAULT_RELAY_BASE,
     ):
         handler = handle_rpc_async or handle_rpc_Async
         if handler is None:
             raise ValueError("handle_rpc_async callback is required")
-        self.creds = derive_rpc_credentials(bot_token)
-        self.relay_base = self.creds.get("relay", DEFAULT_RELAY_BASE).rstrip("/")
-        self.req_topic = self.creds["topic"]
-        self.rpc_key = self.creds["key"]
+        if resolve_user_key is None and access_manager is None:
+            raise ValueError("access_manager or resolve_user_key callback is required")
+
+        def _default_resolve_key(uid: int) -> Optional[str]:
+            assert access_manager is not None
+            if not access_manager.is_authorized(uid):
+                return None
+            return derive_user_rpc_key(
+                bot_token,
+                uid,
+                epoch=access_manager.get_user_epoch(uid),
+            )
+
+        self.relay_base = (relay_base or DEFAULT_RELAY_BASE).rstrip("/")
+        self.req_topic = derive_rpc_topic(bot_token)
+        self._resolve_user_key = resolve_user_key or _default_resolve_key
         self.loop = loop
         self.handle_rpc_async = handler
         self._stop_event = threading.Event()
@@ -337,11 +427,12 @@ class ServerlessRpcBridge:
                             if not isinstance(ev, dict) or ev.get("event") != "message":
                                 continue
                             msg_text = ev.get("message") or ""
-                            if not isinstance(msg_text, str) or not msg_text.startswith("e1."):
+                            if not isinstance(msg_text, str) or not msg_text.startswith("u2."):
                                 continue
-                            decrypted = decrypt_rpc_packet(msg_text, self.rpc_key)
-                            if not decrypted:
+                            auth_res = decrypt_user_rpc_request(msg_text, self._resolve_user_key)
+                            if not auth_res:
                                 continue
+                            auth_uid, decrypted = auth_res
                             try:
                                 req_data = json.loads(decrypted)
                             except ValueError:
@@ -351,20 +442,16 @@ class ServerlessRpcBridge:
                             req_id = str(req_data.get("req_id") or "")
                             if not req_id or req_id in self._seen_req_ids:
                                 continue
-                            # Reject stale or malformed timestamps cleanly without breaking the stream
-                            raw_ts = req_data.get("ts")
-                            if raw_ts is not None and raw_ts != "":
-                                req_ts = parse_int(raw_ts, min_val=0)
-                                if req_ts is None:
-                                    continue
-                                if req_ts and abs(time.time() - req_ts) > 120:
-                                    continue
+                            # Require valid, fresh timestamp (prevents empty-ts replay bypass)
+                            req_ts = parse_int(req_data.get("ts"), min_val=1)
+                            if req_ts is None or abs(time.time() - req_ts) > 120:
+                                continue
                             self._seen_req_ids.add(req_id)
                             if len(self._seen_req_ids) > 500:
                                 self._seen_req_ids.clear()
 
                             asyncio.run_coroutine_threadsafe(
-                                self._process_and_reply(req_id, req_data),
+                                self._process_and_reply(req_id, auth_uid, req_data),
                                 self.loop,
                             )
                 except Exception as e:
@@ -380,18 +467,30 @@ class ServerlessRpcBridge:
                 if self._listen_session is session:
                     self._listen_session = None
 
-    async def _process_and_reply(self, req_id: str, req_data: Dict[str, Any]) -> None:
+    async def _process_and_reply(
+        self,
+        req_id: str,
+        auth_uid: int,
+        req_data: Dict[str, Any],
+    ) -> None:
+        reply_key = self._resolve_user_key(auth_uid)
+        if not reply_key:
+            return
+
+        # Pin authenticated caller ID without overwriting payload["user_id"] (used by user_add/user_remove)
+        safe_req = {**req_data, "_auth_user_id": auth_uid}
         try:
-            response_dict = await self.handle_rpc_async(req_data)
+            response_dict = await self.handle_rpc_async(safe_req)
         except Exception as e:
             log.warning("RPC handler error: %s", e)
             response_dict = {"ok": False, "error": str(e)}
 
         try:
+            reply_key = self._resolve_user_key(auth_uid) or reply_key
             ver_num = parse_int(req_data.get("v")) or 1
             use_v2 = ver_num >= 2
             encrypted_reply = build_bounded_rpc_reply(
-                response_dict, self.rpc_key, use_v2=use_v2
+                response_dict, reply_key, use_v2=use_v2
             )
             reply_bytes = encrypted_reply.encode("utf-8")
             res_topic = f"owrt_r_{req_id}"
@@ -404,8 +503,9 @@ class ServerlessRpcBridge:
                 reply_bytes,
             )
             log.info(
-                "RPC reply sent for request %s (%s, %d bytes)",
+                "RPC reply sent for request %s (uid=%s, %s, %d bytes)",
                 req_id,
+                auth_uid,
                 req_data.get("action"),
                 len(reply_bytes),
             )

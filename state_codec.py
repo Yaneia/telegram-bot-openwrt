@@ -6,7 +6,7 @@ import json
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from adguard_client import AdGuardClient
 from ats_client import AtsClient
@@ -84,7 +84,8 @@ async def build_serverless_snapshot(
     dtek: Optional[DtekClient] = None,
     ats: Optional[AtsClient] = None,
     ecoflow: Optional[EcoflowClient] = None,
-    rpc_creds: Optional[Dict[str, str]] = None,
+    rpc_creds: Optional[Dict[str, Any]] = None,
+    rpc_creds_provider: Optional[Callable[[int], Optional[Dict[str, Any]]]] = None,
     scope: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Delegate snapshot collection to unified ControlPlane."""
@@ -100,6 +101,7 @@ async def build_serverless_snapshot(
         ats=ats,
         ecoflow=ecoflow,
         rpc_creds=rpc_creds,
+        rpc_creds_provider=rpc_creds_provider,
     )
     return await cp.build_snapshot(
         user_id=user_id,
