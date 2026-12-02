@@ -1,4 +1,5 @@
 import asyncio
+from collections import OrderedDict
 import copy
 import gzip
 import hashlib
@@ -6,6 +7,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import threading
 import time
 from typing import Dict, Any, Callable, Awaitable, Optional, Tuple, Union
@@ -13,13 +15,28 @@ from typing import Dict, Any, Callable, Awaitable, Optional, Tuple, Union
 import requests
 
 from auth import AccessManager
-from codec_utils import b64url_decode, b64url_encode, parse_int, suppress_insecure_tls_warning
+from codec_utils import (
+    b64url_decode,
+    b64url_encode,
+    parse_int,
+    safe_gzip_decompress,
+    suppress_insecure_tls_warning,
+)
 from state_codec import encode_state_token
+
+try:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    HAS_AESGCM = True
+except ImportError:
+    AESGCM = None  # type: ignore
+    HAS_AESGCM = False
 
 log = logging.getLogger("rpc_bridge")
 
 DEFAULT_RELAY_BASE = "https://ntfy.sh"
 MAX_RPC_REPLY_BYTES = 3900
+_REQ_ID_RE = re.compile(r"^[0-9a-fA-F]{12,32}$")
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 def derive_rpc_topic(bot_token: str) -> str:
@@ -53,11 +70,101 @@ def derive_rpc_credentials(bot_token: str, user_id: int, epoch: int = 0) -> Dict
     uid = parse_int(user_id, min_val=1)
     if uid is None:
         raise ValueError("user_id must be a positive integer")
-    return {
+    creds: Dict[str, Any] = {
         "topic": derive_rpc_topic(bot_token),
         "uid": uid,
         "key": derive_user_rpc_key(bot_token, uid, epoch=epoch),
     }
+    if HAS_AESGCM:
+        creds["alg"] = "a256gcm"
+    return creds
+
+
+def encrypt_user_rpc_request_aead(inner_text: str, user_id: int, user_key: str) -> str:
+    """
+    Encrypt and authenticate an outgoing RPC request using AES-256-GCM:
+    'u3.<uid>.<iv24hex>.<b64url_ciphertext_and_tag>'.
+    """
+    if not HAS_AESGCM or AESGCM is None:
+        raise RuntimeError("cryptography AESGCM is required for u3 packets")
+    uid = parse_int(user_id, min_val=1)
+    if uid is None or not _HEX64_RE.fullmatch(str(user_key or "")):
+        raise ValueError("Valid user_id and 64-hex user_key are required")
+    iv_bytes = os.urandom(12)
+    iv_hex = iv_bytes.hex()
+    aad = f"u3:{uid}:{iv_hex}".encode("ascii")
+    ct = AESGCM(bytes.fromhex(user_key)).encrypt(iv_bytes, inner_text.encode("utf-8"), aad)
+    return f"u3.{uid}.{iv_hex}.{b64url_encode(ct)}"
+
+
+def decrypt_user_rpc_request_aead(
+    packet: str,
+    resolve_user_key: Callable[[int], Optional[str]],
+) -> Optional[Tuple[int, str]]:
+    """Verify AES-256-GCM tag and decrypt a 'u3.<uid>.<iv24hex>.<b64url>' packet."""
+    if not HAS_AESGCM or AESGCM is None:
+        return None
+    try:
+        parts = packet.strip().split(".")
+        if len(parts) != 4 or parts[0] != "u3":
+            return None
+        _, raw_uid, iv_hex, b64_cipher = parts
+        uid = parse_int(raw_uid, min_val=1)
+        if uid is None or len(iv_hex) != 24:
+            return None
+        iv_bytes = bytes.fromhex(iv_hex)
+        user_key = resolve_user_key(uid)
+        if not user_key or not _HEX64_RE.fullmatch(user_key):
+            return None
+        ct = b64url_decode(b64_cipher)
+        if len(ct) < 16 or len(ct) > 65536:
+            return None
+        aad = f"u3:{uid}:{iv_hex}".encode("ascii")
+        plain_bytes = AESGCM(bytes.fromhex(user_key)).decrypt(iv_bytes, ct, aad)
+        return uid, plain_bytes.decode("utf-8")
+    except Exception:
+        return None
+
+
+def encrypt_rpc_aead_reply(raw_json_bytes: bytes, key_str: str) -> str:
+    """Compress JSON bytes if smaller and encrypt as AES-256-GCM 'e3.<iv24hex>.<b64url>'."""
+    if not HAS_AESGCM or AESGCM is None:
+        raise RuntimeError("cryptography AESGCM is required for e3 packets")
+    if not _HEX64_RE.fullmatch(str(key_str or "")):
+        raise ValueError("64-hex user key is required for AES-256-GCM")
+    gz_bytes = gzip.compress(raw_json_bytes, compresslevel=9)
+    plain_bytes = gz_bytes if len(gz_bytes) < len(raw_json_bytes) else raw_json_bytes
+    iv_bytes = os.urandom(12)
+    iv_hex = iv_bytes.hex()
+    aad = f"e3:{iv_hex}".encode("ascii")
+    ct = AESGCM(bytes.fromhex(key_str)).encrypt(iv_bytes, plain_bytes, aad)
+    return f"e3.{iv_hex}.{b64url_encode(ct)}"
+
+
+def decrypt_rpc_aead_reply(packet: str, key_str: str) -> Optional[bytes]:
+    """Verify AES-256-GCM tag and decrypt a 'e3.<iv24hex>.<b64url>' packet."""
+    if not HAS_AESGCM or AESGCM is None:
+        return None
+    try:
+        if not _HEX64_RE.fullmatch(str(key_str or "")):
+            return None
+        parts = packet.strip().split(".")
+        if len(parts) != 3 or parts[0] != "e3":
+            return None
+        _, iv_hex, b64_cipher = parts
+        if len(iv_hex) != 24:
+            return None
+        iv_bytes = bytes.fromhex(iv_hex)
+        ct = b64url_decode(b64_cipher)
+        if len(ct) < 16:
+            return None
+        aad = f"e3:{iv_hex}".encode("ascii")
+        plain_bytes = AESGCM(bytes.fromhex(key_str)).decrypt(iv_bytes, ct, aad)
+        if plain_bytes[:2] == b"\x1f\x8b":
+            return safe_gzip_decompress(plain_bytes)
+        return plain_bytes
+    except Exception:
+        return None
 
 
 def _xor_keystream(data: bytes, key_str: str, nonce_str: str) -> bytes:
@@ -189,7 +296,7 @@ def decrypt_rpc_gzip_bytes(packet: str, key_str: str) -> Optional[bytes]:
             return None
         plain_bytes = _xor_keystream(cipher_bytes, key_str, nonce_str)
         if plain_bytes[:2] == b"\x1f\x8b":
-            return gzip.decompress(plain_bytes)
+            return safe_gzip_decompress(plain_bytes)
         return plain_bytes
     except Exception:
         return None
@@ -200,12 +307,16 @@ def build_bounded_rpc_reply(
     key_str: str,
     use_v2: bool = True,
     max_bytes: int = MAX_RPC_REPLY_BYTES,
+    use_aead: bool = False,
 ) -> str:
     """
     Encrypt response_dict for ntfy.sh while strictly keeping final UTF-8 packet length <= max_bytes
     (below ntfy's 4096-byte attachment threshold). Does not mutate response_dict.
     """
     def _encode_reply(resp_obj: Dict[str, Any]) -> str:
+        if use_aead and HAS_AESGCM and _HEX64_RE.fullmatch(str(key_str or "")):
+            raw_bytes = json.dumps(resp_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return encrypt_rpc_aead_reply(raw_bytes, key_str)
         if use_v2:
             raw_bytes = json.dumps(resp_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             return encrypt_rpc_gzip_bytes(raw_bytes, key_str)
@@ -333,7 +444,8 @@ class ServerlessRpcBridge:
         self.handle_rpc_async = handler
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
-        self._seen_req_ids = set()
+        self._replay_lock = threading.Lock()
+        self._seen_req_ids: OrderedDict[str, float] = OrderedDict()
         self._pub_lock = threading.Lock()
         self._pub_session = requests.Session()
         self._pub_session.verify = self.verify_tls
@@ -399,6 +511,27 @@ class ServerlessRpcBridge:
             if last_exc is not None:
                 raise last_exc
 
+    def _validate_and_record_request(self, req_id: str, raw_ts: Any) -> bool:
+        """Validate strict req_id format, timestamp freshness (-120s..+30s), and LRU/TTL replay cache."""
+        if not isinstance(req_id, str) or not _REQ_ID_RE.fullmatch(req_id):
+            return False
+        req_ts = parse_int(raw_ts, min_val=1)
+        if req_ts is None:
+            return False
+        now = time.time()
+        if req_ts < now - 120 or req_ts > now + 30:
+            return False
+        with self._replay_lock:
+            stale = [k for k, seen_at in self._seen_req_ids.items() if now - seen_at > 180]
+            for k in stale:
+                self._seen_req_ids.pop(k, None)
+            if req_id in self._seen_req_ids:
+                return False
+            self._seen_req_ids[req_id] = now
+            while len(self._seen_req_ids) > 1024:
+                self._seen_req_ids.popitem(last=False)
+        return True
+
     def _listen_loop(self) -> None:
         session = requests.Session()
         session.verify = self.verify_tls
@@ -429,9 +562,14 @@ class ServerlessRpcBridge:
                             if not isinstance(ev, dict) or ev.get("event") != "message":
                                 continue
                             msg_text = ev.get("message") or ""
-                            if not isinstance(msg_text, str) or not msg_text.startswith("u2."):
+                            if not isinstance(msg_text, str):
                                 continue
-                            auth_res = decrypt_user_rpc_request(msg_text, self._resolve_user_key)
+                            if msg_text.startswith("u3."):
+                                auth_res = decrypt_user_rpc_request_aead(msg_text, self._resolve_user_key)
+                            elif msg_text.startswith("u2."):
+                                auth_res = decrypt_user_rpc_request(msg_text, self._resolve_user_key)
+                            else:
+                                continue
                             if not auth_res:
                                 continue
                             auth_uid, decrypted = auth_res
@@ -442,15 +580,8 @@ class ServerlessRpcBridge:
                             if not isinstance(req_data, dict):
                                 continue
                             req_id = str(req_data.get("req_id") or "")
-                            if not req_id or req_id in self._seen_req_ids:
+                            if not self._validate_and_record_request(req_id, req_data.get("ts")):
                                 continue
-                            # Require valid, fresh timestamp (prevents empty-ts replay bypass)
-                            req_ts = parse_int(req_data.get("ts"), min_val=1)
-                            if req_ts is None or abs(time.time() - req_ts) > 120:
-                                continue
-                            self._seen_req_ids.add(req_id)
-                            if len(self._seen_req_ids) > 500:
-                                self._seen_req_ids.clear()
 
                             asyncio.run_coroutine_threadsafe(
                                 self._process_and_reply(req_id, auth_uid, req_data),
@@ -475,6 +606,8 @@ class ServerlessRpcBridge:
         auth_uid: int,
         req_data: Dict[str, Any],
     ) -> None:
+        if not isinstance(req_id, str) or not _REQ_ID_RE.fullmatch(req_id):
+            return
         reply_key = self._resolve_user_key(auth_uid)
         if not reply_key:
             return
@@ -491,8 +624,9 @@ class ServerlessRpcBridge:
             reply_key = self._resolve_user_key(auth_uid) or reply_key
             ver_num = parse_int(req_data.get("v")) or 1
             use_v2 = ver_num >= 2
+            use_aead = (ver_num >= 3) and HAS_AESGCM
             encrypted_reply = build_bounded_rpc_reply(
-                response_dict, reply_key, use_v2=use_v2
+                response_dict, reply_key, use_v2=use_v2, use_aead=use_aead
             )
             reply_bytes = encrypted_reply.encode("utf-8")
             res_topic = f"owrt_r_{req_id}"

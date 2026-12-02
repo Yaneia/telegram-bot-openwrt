@@ -19,14 +19,61 @@ export function uint8ArrayToBase64Url(bytes) {
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-export async function decompressGzipBytes(compressedBytes) {
+export function hexToBytes(hexStr) {
+  const s = String(hexStr || "").trim();
+  if (s.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(s)) {
+    throw new Error("Invalid hex string");
+  }
+  const out = new Uint8Array(s.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(s.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+export function constantTimeEqualHex(a, b) {
+  const sa = String(a || "");
+  const sb = String(b || "");
+  let diff = sa.length ^ sb.length;
+  const maxLen = Math.max(sa.length, sb.length);
+  for (let i = 0; i < maxLen; i++) {
+    const ca = i < sa.length ? sa.charCodeAt(i) : 0;
+    const cb = i < sb.length ? sb.charCodeAt(i) : 0;
+    diff |= ca ^ cb;
+  }
+  return diff === 0;
+}
+
+export async function decompressGzipBytes(compressedBytes, maxBytes = 262144) {
   if (typeof DecompressionStream !== "undefined") {
     const ds = new DecompressionStream("gzip");
     const writer = ds.writable.getWriter();
-    writer.write(compressedBytes);
-    writer.close();
-    const resp = new Response(ds.readable);
-    return await resp.text();
+    writer.write(compressedBytes).catch(() => {});
+    writer.close().catch(() => {});
+    const reader = ds.readable.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch (_) {}
+          throw new Error("Превышен допустимый размер ответа");
+        }
+        chunks.push(value);
+      }
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    return new TextDecoder("utf-8").decode(merged);
   }
   throw new Error("Ваш браузер не поддерживает распаковку gzip (DecompressionStream)");
 }
@@ -202,27 +249,87 @@ export async function encryptRpcPacket(innerText, keyStr, uid) {
   return `u2.${cleanUid}.${nonceStr}.${macHex}.${uint8ArrayToBase64Url(cipherBytes)}`;
 }
 
-export async function decodeRpcReplyPacket(packet, keyStr) {
-  const parts = String(packet || "").trim().split(".");
-  if (parts.length !== 4 || (parts[0] !== "e1" && parts[0] !== "e2")) return null;
-  const [ver, nonceStr, macHex, b64Cipher] = parts;
-  const cipherBytes = base64UrlToUint8Array(b64Cipher);
-  const enc = new TextEncoder();
-  const prefixBytes = enc.encode(`${keyStr}:${nonceStr}:mac:`);
-  const macInput = new Uint8Array(prefixBytes.length + cipherBytes.length);
-  macInput.set(prefixBytes, 0);
-  macInput.set(cipherBytes, prefixBytes.length);
-  const macHash = await sha256Bytes(macInput);
-  const expectedMac = bytesToHex(macHash).slice(0, 24);
-  if (macHex !== expectedMac) return null;
-  const plainBytes = await xorKeystream(cipherBytes, keyStr, nonceStr);
-  if (ver === "e2") {
-    const isGzip = plainBytes.length >= 2 && plainBytes[0] === 0x1f && plainBytes[1] === 0x8b;
-    const jsonText = isGzip
-      ? await decompressGzipBytes(plainBytes)
-      : new TextDecoder("utf-8").decode(plainBytes);
-    return JSON.parse(jsonText);
+export async function encryptRpcPacketAead(innerText, keyStr, uid) {
+  const cleanUid = Math.trunc(Number(uid));
+  if (!Number.isFinite(cleanUid) || cleanUid <= 0) {
+    throw new Error("Missing RPC user ID");
   }
-  const innerToken = new TextDecoder("utf-8").decode(plainBytes);
-  return await decodeStateToken(innerToken);
+  if (!/^[0-9a-fA-F]{64}$/.test(String(keyStr || ""))) {
+    throw new Error("Invalid AES-256 key");
+  }
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const ivHex = bytesToHex(iv);
+  const enc = new TextEncoder();
+  const aad = enc.encode(`u3:${cleanUid}:${ivHex}`);
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    hexToBytes(keyStr),
+    { name: "AES-GCM" },
+    false,
+    ["encrypt"]
+  );
+  const ctBuf = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
+    cryptoKey,
+    enc.encode(innerText)
+  );
+  return `u3.${cleanUid}.${ivHex}.${uint8ArrayToBase64Url(new Uint8Array(ctBuf))}`;
+}
+
+export async function decodeRpcReplyPacket(packet, keyStr) {
+  try {
+    const parts = String(packet || "").trim().split(".");
+    if (parts[0] === "e3") {
+      if (parts.length !== 3 || !/^[0-9a-fA-F]{24}$/.test(parts[1])) return null;
+      if (!/^[0-9a-fA-F]{64}$/.test(String(keyStr || ""))) return null;
+      const [, ivHex, b64Cipher] = parts;
+      const iv = hexToBytes(ivHex);
+      const ct = base64UrlToUint8Array(b64Cipher);
+      const enc = new TextEncoder();
+      const aad = enc.encode(`e3:${ivHex}`);
+      const cryptoKey = await crypto.subtle.importKey(
+        "raw",
+        hexToBytes(keyStr),
+        { name: "AES-GCM" },
+        false,
+        ["decrypt"]
+      );
+      const plainBuf = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
+        cryptoKey,
+        ct
+      );
+      const plainBytes = new Uint8Array(plainBuf);
+      const isGzip = plainBytes.length >= 2 && plainBytes[0] === 0x1f && plainBytes[1] === 0x8b;
+      const jsonText = isGzip
+        ? await decompressGzipBytes(plainBytes)
+        : new TextDecoder("utf-8").decode(plainBytes);
+      return JSON.parse(jsonText);
+    }
+
+    if (parts.length !== 4 || (parts[0] !== "e1" && parts[0] !== "e2")) return null;
+    const [ver, nonceStr, macHex, b64Cipher] = parts;
+    const cipherBytes = base64UrlToUint8Array(b64Cipher);
+    const enc = new TextEncoder();
+    const prefixBytes = enc.encode(`${keyStr}:${nonceStr}:mac:`);
+    const macInput = new Uint8Array(prefixBytes.length + cipherBytes.length);
+    macInput.set(prefixBytes, 0);
+    macInput.set(cipherBytes, prefixBytes.length);
+    const macHash = await sha256Bytes(macInput);
+    const expectedMac = bytesToHex(macHash).slice(0, 24);
+    if (!constantTimeEqualHex(macHex.toLowerCase(), expectedMac)) return null;
+    const plainBytes = await xorKeystream(cipherBytes, keyStr, nonceStr);
+    if (ver === "e2") {
+      const isGzip = plainBytes.length >= 2 && plainBytes[0] === 0x1f && plainBytes[1] === 0x8b;
+      const jsonText = isGzip
+        ? await decompressGzipBytes(plainBytes)
+        : new TextDecoder("utf-8").decode(plainBytes);
+      return JSON.parse(jsonText);
+    }
+    const innerToken = new TextDecoder("utf-8").decode(plainBytes);
+    return await decodeStateToken(innerToken);
+  } catch (_) {
+    return null;
+  }
 }

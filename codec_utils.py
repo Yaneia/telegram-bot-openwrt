@@ -1,11 +1,15 @@
 import base64
 import contextlib
+import gzip
+import io
 import logging
 import re
 import warnings
 from typing import Any, Iterator, Optional, Union
 
 _audit_logger = logging.getLogger("audit")
+
+MAX_DECOMPRESSED_BYTES = 262144  # 256 KB bomb guard for compressed URL/RPC payloads
 
 _MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -112,6 +116,17 @@ def suppress_insecure_tls_warning(verify_tls: Any) -> Iterator[None]:
             yield
     else:
         yield
+
+
+def safe_gzip_decompress(
+    data: bytes, max_bytes: int = MAX_DECOMPRESSED_BYTES
+) -> bytes:
+    """Decompress gzip stream while capping maximum output size to prevent zip bombs."""
+    with gzip.GzipFile(fileobj=io.BytesIO(data)) as gz:
+        out = gz.read(max_bytes + 1)
+    if len(out) > max_bytes:
+        raise ValueError(f"Decompressed gzip payload exceeds {max_bytes} bytes")
+    return out
 
 
 def audit_log(

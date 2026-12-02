@@ -11,18 +11,23 @@ from tests._stubs import install_missing_stubs
 install_missing_stubs()
 
 from auth import AccessManager
+from codec_utils import safe_gzip_decompress
 from rpc_bridge import (
     MAX_RPC_REPLY_BYTES,
     ServerlessRpcBridge,
     build_bounded_rpc_reply,
+    decrypt_rpc_aead_reply,
     decrypt_rpc_gzip_bytes,
     decrypt_rpc_packet,
     decrypt_user_rpc_request,
+    decrypt_user_rpc_request_aead,
     derive_rpc_credentials,
     derive_user_rpc_key,
+    encrypt_rpc_aead_reply,
     encrypt_rpc_gzip_bytes,
     encrypt_rpc_packet,
     encrypt_user_rpc_request,
+    encrypt_user_rpc_request_aead,
 )
 
 
@@ -87,6 +92,34 @@ class TestRpcBridge(unittest.TestCase):
         self.assertTrue(pkt2.startswith("e2."))
         self.assertEqual(decrypt_rpc_gzip_bytes(pkt2, self.creds["key"]), raw_bytes)
         self.assertIsNone(decrypt_rpc_gzip_bytes(pkt2, "wrong_key"))
+
+    def test_sec06_aead_u3_e3_and_gzip_bomb_guard(self):
+        import gzip
+
+        self.assertEqual(self.creds.get("alg"), "a256gcm")
+        key_admin = derive_user_rpc_key(self.bot_token, 1001)
+        key_user = derive_user_rpc_key(self.bot_token, 2002)
+        keys = {1001: key_admin, 2002: key_user}
+
+        req_payload = json.dumps({"v": 3, "req_id": "a" * 32, "ts": int(time.time()), "action": "get_state"})
+        pkt_u3 = encrypt_user_rpc_request_aead(req_payload, 2002, key_user)
+        self.assertTrue(pkt_u3.startswith("u3.2002."))
+        self.assertEqual(decrypt_user_rpc_request_aead(pkt_u3, keys.get), (2002, req_payload))
+
+        # Tampering AAD uid -> GCM tag verification fails
+        parts = pkt_u3.split(".")
+        self.assertIsNone(decrypt_user_rpc_request_aead(".".join(["u3", "1001", parts[2], parts[3]]), keys.get))
+
+        raw_reply = json.dumps({"ok": True, "message": "AES-GCM OK " * 5}).encode("utf-8")
+        pkt_e3 = encrypt_rpc_aead_reply(raw_reply, key_user)
+        self.assertTrue(pkt_e3.startswith("e3."))
+        self.assertEqual(decrypt_rpc_aead_reply(pkt_e3, key_user), raw_reply)
+        self.assertIsNone(decrypt_rpc_aead_reply(pkt_e3, key_admin))
+
+        # Gzip bomb guard rejects oversized decompressed payloads
+        bomb = gzip.compress(b"A" * 300000, compresslevel=9)
+        with self.assertRaises(ValueError):
+            safe_gzip_decompress(bomb, max_bytes=262144)
 
     def test_bounded_reply_pops_devices_key_and_enforces_hard_cap(self):
         heavy_resp = {
@@ -157,7 +190,7 @@ class TestRpcBridgeAsyncLifecycle(unittest.IsolatedAsyncioTestCase):
 
             # Non-numeric version falls back to e1. reply encrypted with user 2002's key only
             await bridge._process_and_reply(
-                "abc123",
+                "abcdef012345",
                 2002,
                 {"v": "not_an_int", "action": "user_add", "user_id": 3003, "_auth_user_id": 1001},
             )
@@ -174,13 +207,36 @@ class TestRpcBridgeAsyncLifecycle(unittest.IsolatedAsyncioTestCase):
 
             # v=2 reply encrypted as e2. with admin's key
             await bridge._process_and_reply(
-                "req2",
+                "abcdef012346",
                 1001,
                 {"v": 2, "ts": int(time.time()), "action": "get_state"},
             )
             self.assertTrue(posted[1][1].startswith(b"e2."))
             self.assertIsNotNone(decrypt_rpc_gzip_bytes(posted[1][1].decode("utf-8"), key_admin))
             self.assertIsNone(decrypt_rpc_gzip_bytes(posted[1][1].decode("utf-8"), key_user))
+
+            # v=3 reply encrypted as e3. (AES-256-GCM) with user 2002's key
+            await bridge._process_and_reply(
+                "0123456789abcdef0123456789abcdef",
+                2002,
+                {"v": 3, "ts": int(time.time()), "action": "get_state"},
+            )
+            self.assertTrue(posted[2][1].startswith(b"e3."))
+            self.assertIsNotNone(decrypt_rpc_aead_reply(posted[2][1].decode("utf-8"), key_user))
+            self.assertIsNone(decrypt_rpc_aead_reply(posted[2][1].decode("utf-8"), key_admin))
+
+            # SEC-06 replay/req_id/skew checks and OrderedDict capacity retention
+            now = int(time.time())
+            self.assertFalse(bridge._validate_and_record_request("../evil", now))
+            self.assertFalse(bridge._validate_and_record_request("short", now))
+            self.assertFalse(bridge._validate_and_record_request("a" * 32, now + 90))
+            self.assertFalse(bridge._validate_and_record_request("a" * 32, None))
+            self.assertTrue(bridge._validate_and_record_request("a" * 32, now))
+            self.assertFalse(bridge._validate_and_record_request("a" * 32, now))
+            for i in range(1030):
+                self.assertTrue(bridge._validate_and_record_request(f"{i:032x}", now))
+            # Recent ID must NOT be wiped by a full cache clear
+            self.assertFalse(bridge._validate_and_record_request(f"{1029:032x}", now))
 
             # Removing user 2002 bumps epoch and blocks old epoch=0 request decryption
             old_pkt = encrypt_user_rpc_request(

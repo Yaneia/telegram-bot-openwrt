@@ -4,6 +4,7 @@ import {
   decodeRpcReplyPacket,
   encryptLegacyRpcPacket,
   encryptRpcPacket,
+  encryptRpcPacketAead,
 } from "./crypto.js";
 
 let rpcSeqCounter = 0;
@@ -42,13 +43,13 @@ export async function apiCall(path, options = {}) {
   return data;
 }
 
-export function waitForRpcReply(relayBase, resTopic, timeoutMs = 18000, abortRef = null) {
+export function waitForRpcReply(relayBase, resTopic, keyStr, timeoutMs = 18000, abortRef = null) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let es = null;
     const pollTimers = [];
 
-    const finish = (err, msg) => {
+    const finish = (err, res) => {
       if (settled) return;
       settled = true;
       clearTimeout(mainTimer);
@@ -59,7 +60,20 @@ export function waitForRpcReply(relayBase, resTopic, timeoutMs = 18000, abortRef
         } catch (_) {}
       }
       if (err) reject(err);
-      else resolve(msg);
+      else resolve(res);
+    };
+
+    const acceptCandidate = async (msg) => {
+      if (settled || !msg) return false;
+      if (!msg.startsWith("e3.") && !msg.startsWith("e2.") && !msg.startsWith("e1.")) {
+        return false;
+      }
+      const decoded = await decodeRpcReplyPacket(msg, keyStr);
+      if (decoded) {
+        finish(null, decoded);
+        return true;
+      }
+      return false;
     };
 
     if (abortRef) {
@@ -70,17 +84,15 @@ export function waitForRpcReply(relayBase, resTopic, timeoutMs = 18000, abortRef
       finish(new Error("Превышено время ожидания ответа от роутера"));
     }, timeoutMs);
 
-    // 1. Real-time SSE stream
+    // 1. Real-time SSE stream (authenticates candidate before settling to resist relay spoofing)
     if (typeof EventSource !== "undefined") {
       try {
         es = new EventSource(`${relayBase}/${resTopic}/sse?since=all`);
-        es.onmessage = (ev) => {
+        es.onmessage = async (ev) => {
           try {
             const data = JSON.parse(ev.data);
             const msg = data && data.message ? String(data.message) : "";
-            if (msg.startsWith("e1.") || msg.startsWith("e2.")) {
-              finish(null, msg);
-            }
+            await acceptCandidate(msg);
           } catch (_) {}
         };
       } catch (_) {}
@@ -95,13 +107,11 @@ export function waitForRpcReply(relayBase, resTopic, timeoutMs = 18000, abortRef
         const text = await resp.text();
         const lines = text.split("\n").filter(Boolean);
         for (const line of lines) {
+          if (settled) return;
           try {
             const obj = JSON.parse(line);
             const msg = obj && obj.message ? String(obj.message) : "";
-            if (msg.startsWith("e1.") || msg.startsWith("e2.")) {
-              finish(null, msg);
-              return;
-            }
+            if (await acceptCandidate(msg)) return;
           } catch (_) {}
         }
       } catch (_) {}
@@ -120,6 +130,7 @@ export async function executeRpcCommand(cmdPayload, options = {}) {
   const silent = Boolean(options.silent);
   const rpcUid = Number((state.rpc && state.rpc.uid) || 0);
   const isV2Auth = Boolean(rpcUid > 0 && String(state.rpc.key || "").length >= 64);
+  const isAeadAuth = Boolean(isV2Auth && state.rpc.alg === "a256gcm");
 
   const mySeq = ++rpcSeqCounter;
   if (!silent || (cmdPayload && cmdPayload.action !== "get_state")) {
@@ -135,7 +146,7 @@ export async function executeRpcCommand(cmdPayload, options = {}) {
 
   const abortRef = {};
   try {
-    const randBytes = new Uint8Array(6);
+    const randBytes = new Uint8Array(16);
     crypto.getRandomValues(randBytes);
     const reqId = bytesToHex(randBytes);
     const relayBase = (state.rpc.relay || "https://ntfy.sh").replace(/\/+$/, "");
@@ -143,7 +154,7 @@ export async function executeRpcCommand(cmdPayload, options = {}) {
 
     const fullReq = isV2Auth
       ? Object.assign({}, cmdPayload, {
-          v: 2,
+          v: isAeadAuth ? 3 : 2,
           req_id: reqId,
           ts: Math.floor(Date.now() / 1000),
           first_name: state.user ? state.user.first_name || "" : "",
@@ -159,12 +170,14 @@ export async function executeRpcCommand(cmdPayload, options = {}) {
           username: state.user ? state.user.username || "" : "",
         });
 
-    const encryptedReq = isV2Auth
+    const encryptedReq = isAeadAuth
+      ? await encryptRpcPacketAead(JSON.stringify(fullReq), state.rpc.key, rpcUid)
+      : isV2Auth
       ? await encryptRpcPacket(JSON.stringify(fullReq), state.rpc.key, rpcUid)
       : await encryptLegacyRpcPacket(JSON.stringify(fullReq), state.rpc.key);
 
     const replyTimeoutMs = isV2Auth ? 18000 : 7000;
-    const replyPromise = waitForRpcReply(relayBase, resTopic, replyTimeoutMs, abortRef);
+    const replyPromise = waitForRpcReply(relayBase, resTopic, state.rpc.key, replyTimeoutMs, abortRef);
     replyPromise.catch(() => {});
 
     const postUrl = `${relayBase}/${state.rpc.topic}`;
@@ -194,11 +207,7 @@ export async function executeRpcCommand(cmdPayload, options = {}) {
       throw new Error(`Ошибка отправки команды (${postStatus})`);
     }
 
-    const encryptedReply = await replyPromise;
-    const res = await decodeRpcReplyPacket(encryptedReply, state.rpc.key);
-    if (!res) {
-      throw new Error("Не удалось расшифровать ответ от роутера");
-    }
+    const res = await replyPromise;
     if (res.ok === false) {
       throw new Error(res.error || "Ошибка выполнения команды");
     }
