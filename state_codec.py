@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, Optional
 from adguard_client import AdGuardClient
 from ats_client import AtsClient
 from auth import AccessManager
-from codec_utils import b64url_decode, b64url_encode, parse_int
+from codec_utils import b64url_decode, b64url_encode, parse_int, safe_gzip_decompress
 from control_plane import ControlPlane
 from dtek_client import DtekClient
 from ecoflow_client import EcoflowClient
@@ -35,7 +35,7 @@ def encode_state_token(payload: Dict[str, Any]) -> str:
 def decode_state_token(token: str) -> Dict[str, Any]:
     """Decode a 'z.<b64url>' or 'j.<b64url>' state token."""
     if token.startswith("z."):
-        raw = gzip.decompress(b64url_decode(token[2:]))
+        raw = safe_gzip_decompress(b64url_decode(token[2:]))
         return json.loads(raw.decode("utf-8"))
     if token.startswith("j."):
         raw = b64url_decode(token[2:])
@@ -256,6 +256,7 @@ def encode_combined_snapshot_with_budget(
                     "user_id": u.get("user_id"),
                     "username": u.get("username") or "",
                     "first_name": (u.get("first_name") or "")[:20],
+                    "thread_id": u.get("thread_id"),
                     "active": bool(u.get("active", True)),
                     "slots": u.get("slots") or [],
                     "updated_at": _short_ts(u.get("updated_at")),

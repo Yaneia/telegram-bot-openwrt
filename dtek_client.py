@@ -497,6 +497,10 @@ class DtekClient:
                     sel = [f"{id_col} AS user_id"]
                     for col in ("username", "first_name", "is_active", "updated_at", "created_at"):
                         sel.append(col if col in uc else f"NULL AS {col}")
+                    thread_col = next(
+                        (c for c in ("thread_id", "message_thread_id", "topic_id") if c in uc), None
+                    )
+                    sel.append(f"{thread_col} AS thread_id" if thread_col else "NULL AS thread_id")
                     order_col = "updated_at" if "updated_at" in uc else ("created_at" if "created_at" in uc else id_col)
                     u_rows = conn.execute(
                         f"SELECT {', '.join(sel)} FROM users ORDER BY {order_col} DESC LIMIT 25;"
@@ -509,6 +513,7 @@ class DtekClient:
                                 "user_id": uid,
                                 "username": str(ur["username"] or ""),
                                 "first_name": str(ur["first_name"] or ""),
+                                "thread_id": ur["thread_id"] if ur["thread_id"] not in (None, "", 0) else None,
                                 "active": bool(ur["is_active"]) if ur["is_active"] is not None else True,
                                 "updated_at": str(c_info.get("last_seen") or ur["updated_at"] or ur["created_at"] or ""),
                                 "slots": slots_by_user.get(uid, []),

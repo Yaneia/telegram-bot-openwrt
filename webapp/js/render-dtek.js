@@ -158,6 +158,7 @@ export function renderDtek() {
     usersEl.innerHTML = rUsers
       .map((usr) => {
         const uname = usr.username ? `@${usr.username}` : `ID ${usr.user_id}`;
+        const threadStr = usr.thread_id ? ` • 🧵 ${usr.thread_id}` : "";
         const slotsStr =
           usr.slots && usr.slots.length > 0
             ? usr.slots.join(" • ")
@@ -176,7 +177,7 @@ export function renderDtek() {
                   <span class="item-meta">(${escapeHtml(uname)})</span>
                 </div>
                 <div class="item-meta" style="margin-top:4px;">
-                  📍 ${escapeHtml(slotsStr)} • 🕒 ${escapeHtml(usr.updated_at || "—")}
+                  📍 ${escapeHtml(slotsStr)} • 🕒 ${escapeHtml(usr.updated_at || "—")}${escapeHtml(threadStr)}
                 </div>
               </div>
               ${clicksBadge}
