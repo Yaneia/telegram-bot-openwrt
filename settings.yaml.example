@@ -13,7 +13,7 @@ logging:
   backup_count: 3
 
 webapp:
-  static_url: "https://<your-username>.github.io/telegram-bot-openwrt/"
+  static_url: "https://<your-username>.github.io/telegram_bot_openwrt/"
   enabled: false                              # Keep false so NO HTTP port is opened on the router
   chat_menu_enabled: false                    # false = hide legacy inline text menu in chat (use Mini Apps only)
   rpc_bridge: true                            # true = execute button clicks in background without closing Mini App or spamming chat

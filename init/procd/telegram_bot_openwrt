@@ -6,7 +6,7 @@ STOP=10
 
 USE_PROCD=1
 
-APP_DIR="/root/telegram-bot-openwrt"
+APP_DIR="/root/telegram_bot_openwrt"
 
 start_service() {
     procd_open_instance

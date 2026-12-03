@@ -52,7 +52,7 @@ pip install -r requirements.txt
 python3 main.py
 ```
 
-Or install the provided `procd` service script from [`init/procd/telegram-bot-openwrt`](init/procd/telegram-bot-openwrt).
+Or install the provided `procd` service script from [`init/procd/telegram_bot_openwrt`](init/procd/telegram_bot_openwrt).
 
 > Run only **one** instance per bot token (either the procd service or a manual `python3 main.py`), otherwise Telegram returns `409 Conflict`.
 
