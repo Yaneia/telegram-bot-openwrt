@@ -445,6 +445,12 @@ def create_runtime(
         ecoflow=ecoflow,
         rpc_creds_provider=_rpc_creds_for_user,
     )
+    raw_origins = webapp_cfg.get("allowed_origins") or []
+    if isinstance(raw_origins, str):
+        allowed_origins = [x.strip() for x in raw_origins.split(",") if x.strip()]
+    else:
+        allowed_origins = [str(x).strip() for x in raw_origins if x]
+
     webapp_server = WebAppServer(
         bot_token=bot_token,
         access_manager=access_manager,
@@ -462,6 +468,7 @@ def create_runtime(
         unifi_client=unifi,
         dtek_client=dtek,
         control_plane=control_plane,
+        allowed_origins=allowed_origins,
     )
 
     return BotRuntime(

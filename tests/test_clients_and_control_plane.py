@@ -190,7 +190,7 @@ class TestClientRefactoring(unittest.TestCase):
             conn.close()
             st = DtekClient(DtekConfig(db_path=db_path, enabled=True)).get_stats()
             self.assertEqual(len(st["recent_users"]), 1)
-            self.assertEqual(st["recent_users"][0]["user_id"], 101)
+            self.assertEqual(st["recent_users"][0]["user_id"], "101")
         finally:
             os.unlink(db_path)
 
@@ -270,7 +270,9 @@ class TestControlPlaneWebAppAndRuntime(unittest.IsolatedAsyncioTestCase):
         self.assertIn("unifi", net)
 
         rpc_body = json.dumps({"action": "unifi_wlan_toggle", "wlan_id": "w2", "name": "Guest", "enabled": False}).encode("utf-8")
-        st, body, _ = await self.server._route_request("POST", "/api/rpc", {}, {}, rpc_body)
+        st, body, _ = await self.server._route_request(
+            "POST", "/api/rpc", {}, {"content-type": "application/json"}, rpc_body
+        )
         self.assertEqual(st, 200)
         rpc_res = json.loads(body.decode("utf-8"))
         self.assertTrue(rpc_res["ok"])
@@ -553,9 +555,72 @@ class TestControlPlaneWebAppAndRuntime(unittest.IsolatedAsyncioTestCase):
         finally:
             await rt.shutdown()
 
+    async def test_sec07_webapp_server_loopback_cors_and_content_type(self):
+        with self.assertRaises(ValueError):
+            WebAppServer(
+                bot_token="123456:ABC",
+                access_manager=self.access,
+                router_clients={},
+                adguard_client=None,
+                adguard_default_duration_ms=600000,
+                wol_hosts={},
+                executor=self.executor,
+                host="0.0.0.0",
+                dev_mode=True,
+                control_plane=self.cp,
+            )
 
-if __name__ == "__main__":
-    unittest.main()
+        # Non-dev server on 0.0.0.0 remains allowed
+        non_dev = WebAppServer(
+            bot_token="123456:ABC",
+            access_manager=self.access,
+            router_clients={},
+            adguard_client=None,
+            adguard_default_duration_ms=600000,
+            wol_hosts={},
+            executor=self.executor,
+            host="0.0.0.0",
+            dev_mode=False,
+            allowed_origins=["*", "https://tma.example.com/"],
+            control_plane=self.cp,
+        )
+        self.assertEqual(non_dev._resolve_cors_origin({"origin": "https://tma.example.com/"}), "https://tma.example.com")
+        self.assertEqual(non_dev._resolve_cors_origin({"origin": "https://evil.example"}), "")
+
+        rpc_body = json.dumps({"action": "get_state"}).encode("utf-8")
+        st_no_ct, _, _ = await self.server._route_request("POST", "/api/rpc", {}, {}, rpc_body)
+        self.assertEqual(st_no_ct, 415)
+
+        st_text_ct, _, _ = await self.server._route_request(
+            "POST", "/api/rpc", {}, {"content-type": "text/plain"}, rpc_body
+        )
+        self.assertEqual(st_text_ct, 415)
+
+        st_cross_origin, _, _ = await self.server._route_request(
+            "POST",
+            "/api/rpc",
+            {},
+            {
+                "content-type": "application/json",
+                "origin": "https://evil.example",
+                "host": "127.0.0.1:8080",
+            },
+            rpc_body,
+        )
+        self.assertEqual(st_cross_origin, 403)
+
+        st_same_origin, _, _ = await self.server._route_request(
+            "POST",
+            "/api/rpc",
+            {},
+            {
+                "content-type": "application/json",
+                "origin": "http://127.0.0.1:8080",
+                "host": "127.0.0.1:8080",
+            },
+            rpc_body,
+        )
+        self.assertEqual(st_same_origin, 200)
 
 
 class FileLoggingTests(unittest.TestCase):
@@ -582,3 +647,7 @@ class FileLoggingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             self.assertIsNone(bot_main.setup_file_logging({"enabled": False}, d))
             self.assertFalse(os.path.exists(os.path.join(d, "log")))
+
+
+if __name__ == "__main__":
+    unittest.main()

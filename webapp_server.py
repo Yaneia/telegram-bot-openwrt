@@ -4,7 +4,7 @@ import logging
 import mimetypes
 import os
 from concurrent.futures import ThreadPoolExecutor
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple
 from urllib.parse import urlparse, parse_qs
 
 from adguard_client import AdGuardClient
@@ -19,6 +19,7 @@ from unifi_client import UniFiClient
 log = logging.getLogger("webapp")
 
 WEBAPP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "webapp")
+LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
 
 class WebAppServer:
@@ -45,6 +46,7 @@ class WebAppServer:
         unifi_client: Optional[UniFiClient] = None,
         dtek_client: Optional[DtekClient] = None,
         control_plane: Optional[ControlPlane] = None,
+        allowed_origins: Optional[List[str]] = None,
     ):
         self.bot_token = bot_token
         self.access = access_manager
@@ -57,6 +59,15 @@ class WebAppServer:
         self.port = port
         self.dev_mode = dev_mode
         self.dev_user_id = dev_user_id
+        self.allowed_origins: List[str] = [
+            o.strip().rstrip("/")
+            for o in (allowed_origins or [])
+            if isinstance(o, str) and o.strip() and o.strip() != "*"
+        ]
+        if self.dev_mode and self.host.strip().lower() not in LOOPBACK_HOSTS:
+            raise ValueError(
+                f"Refusing to enable WebAppServer dev_mode on non-loopback host {self.host!r}"
+            )
         self.ats = ats_client
         self.ecoflow = ecoflow_client
         self.unifi = unifi_client
@@ -76,6 +87,10 @@ class WebAppServer:
         self._server: Optional[asyncio.AbstractServer] = None
 
     async def start(self) -> None:
+        if self.dev_mode and self.host.strip().lower() not in LOOPBACK_HOSTS:
+            raise ValueError(
+                f"Refusing to enable WebAppServer dev_mode on non-loopback host {self.host!r}"
+            )
         self._server = await asyncio.start_server(
             self._handle_connection, host=self.host, port=self.port
         )
@@ -125,15 +140,23 @@ class WebAppServer:
             parsed_url = urlparse(raw_target)
             path = parsed_url.path
             query = parse_qs(parsed_url.query)
+            cors_origin = self._resolve_cors_origin(headers)
 
             if method == "OPTIONS":
-                await self._send_response(writer, 204, b"", "text/plain")
+                if headers.get("origin") and not cors_origin and not self._is_origin_allowed_for_mutation(headers):
+                    await self._send_response(writer, 403, b"", "text/plain")
+                else:
+                    await self._send_response(
+                        writer, 204, b"", "text/plain", cors_origin=cors_origin
+                    )
                 return
 
             status, content, content_type = await self._route_request(
                 method, path, query, headers, body_bytes
             )
-            await self._send_response(writer, status, content, content_type)
+            await self._send_response(
+                writer, status, content, content_type, cors_origin=cors_origin
+            )
         except Exception as e:
             log.debug("HTTP connection error: %s", e)
         finally:
@@ -143,12 +166,30 @@ class WebAppServer:
             except Exception:
                 pass
 
+    def _resolve_cors_origin(self, headers: Dict[str, str]) -> str:
+        origin = headers.get("origin", "").strip().rstrip("/")
+        if origin and origin in self.allowed_origins:
+            return origin
+        return ""
+
+    def _is_origin_allowed_for_mutation(self, headers: Dict[str, str]) -> bool:
+        origin = headers.get("origin", "").strip().rstrip("/")
+        if not origin:
+            return True
+        if origin in self.allowed_origins:
+            return True
+        host_hdr = headers.get("host", "").strip()
+        if host_hdr and origin in (f"http://{host_hdr}", f"https://{host_hdr}"):
+            return True
+        return False
+
     async def _send_response(
         self,
         writer: asyncio.StreamWriter,
         status: int,
         body: bytes,
         content_type: str = "application/json; charset=utf-8",
+        cors_origin: str = "",
     ) -> None:
         reason = {
             200: "OK",
@@ -158,20 +199,31 @@ class WebAppServer:
             403: "Forbidden",
             404: "Not Found",
             405: "Method Not Allowed",
+            415: "Unsupported Media Type",
             500: "Internal Server Error",
         }.get(status, "OK")
         header_lines = [
             f"HTTP/1.1 {status} {reason}",
             f"Content-Type: {content_type}",
             f"Content-Length: {len(body)}",
-            "Access-Control-Allow-Origin: *",
-            "Access-Control-Allow-Headers: Content-Type, X-Telegram-Init-Data, Authorization",
-            "Access-Control-Allow-Methods: GET, POST, OPTIONS",
-            "Cache-Control: no-store",
-            "Connection: close",
-            "",
-            "",
         ]
+        if cors_origin:
+            header_lines.extend(
+                [
+                    f"Access-Control-Allow-Origin: {cors_origin}",
+                    "Vary: Origin",
+                    "Access-Control-Allow-Headers: Content-Type, X-Telegram-Init-Data, Authorization",
+                    "Access-Control-Allow-Methods: GET, POST, OPTIONS",
+                ]
+            )
+        header_lines.extend(
+            [
+                "Cache-Control: no-store",
+                "Connection: close",
+                "",
+                "",
+            ]
+        )
         writer.write("\r\n".join(header_lines).encode("utf-8") + body)
         await writer.drain()
 
@@ -257,6 +309,17 @@ class WebAppServer:
 
         # All other /api/* endpoints require Telegram WebApp authentication
         if path.startswith("/api/"):
+            if method == "POST":
+                if not self._is_origin_allowed_for_mutation(headers):
+                    return self._json_response(
+                        403, {"ok": False, "error": "Cross-origin POST forbidden"}
+                    )
+                ctype = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                if ctype != "application/json":
+                    return self._json_response(
+                        415, {"ok": False, "error": "Content-Type must be application/json"}
+                    )
+
             user = self._authenticate(headers, query)
             if user is None:
                 return self._json_response(
