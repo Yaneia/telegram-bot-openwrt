@@ -93,6 +93,9 @@ def setup_file_logging(cfg: Optional[Dict[str, Any]], base_dir: str) -> Optional
     handler.addFilter(_RedactTokenFilter())
     handler._bot_file_handler = True  # type: ignore[attr-defined]
     root.addHandler(handler)
+    # Root defaults to WARNING when no basicConfig ran; ensure records reach the handler.
+    if root.level == logging.NOTSET or root.level > handler.level:
+        root.setLevel(handler.level)
     log.info("File logging enabled: %s", path)
     return path
 
