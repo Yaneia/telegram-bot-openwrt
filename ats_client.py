@@ -404,6 +404,7 @@ class AtsConfig:
     notify_bot_token: str = ""
     notify_chat_id: str = ""
     notify_thread_id: Optional[int] = None
+    state_file: str = ""  # persisted mode/since_ts (survives restarts); empty = in-memory only
     witnesses: List[WitnessDeviceSpec] = field(default_factory=list)
 
 
@@ -518,6 +519,7 @@ def build_ats_config_from_settings_or_env(raw_cfg: Optional[Dict[str, Any]], bas
         notify_bot_token=notify_bot_token,
         notify_chat_id=notify_chat_id,
         notify_thread_id=notify_thread_id,
+        state_file=os.path.join(base_dir, "ats_state.json"),
         witnesses=witnesses,
     )
 
@@ -726,9 +728,48 @@ class AtsClient:
         self._state_since_ts: int = 0
         self._last_state_code: Optional[str] = None
         self._enforced_total: int = 0
+        self._load_persisted_state()
+        # Mode known before this process started (used by the monitor to keep durations across restarts)
+        self._boot_code: Optional[str] = self._last_state_code
+        self._boot_since_ts: int = self._state_since_ts
         self._bg_task: Optional[asyncio.Task] = None
         self._stop_event: Optional[asyncio.Event] = None
         self._closed: bool = False
+
+    def _load_persisted_state(self) -> None:
+        path = self.cfg.state_file
+        if not path or not os.path.isfile(path):
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            code = data.get("state_code")
+            since = int(data.get("since_ts") or 0)
+            if code and since > 0:
+                self._last_state_code = str(code)
+                self._state_since_ts = since
+            self._enforced_total = int(data.get("enforced_total") or 0)
+        except Exception as exc:
+            log.warning("Не удалось прочитать состояние АВР %s: %s", path, exc)
+
+    def _save_persisted_state(self) -> None:
+        path = self.cfg.state_file
+        if not path or not self._last_state_code:
+            return
+        try:
+            tmp = f"{path}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "state_code": self._last_state_code,
+                        "since_ts": self._state_since_ts,
+                        "enforced_total": self._enforced_total,
+                    },
+                    f,
+                )
+            os.replace(tmp, path)
+        except Exception as exc:
+            log.warning("Не удалось сохранить состояние АВР %s: %s", path, exc)
 
     def close(self) -> None:
         """Shutdown internal witness thread pool idempotently."""
@@ -787,8 +828,10 @@ class AtsClient:
             if code != self._last_state_code:
                 self._state_since_ts = now_unix
                 self._last_state_code = code
+                self._save_persisted_state()
             if raw.get("enforced_to_source_a"):
                 self._enforced_total += 1
+                self._save_persisted_state()
 
             raw["state_since_ts"] = self._state_since_ts or now_unix
             raw["enforced_total"] = self._enforced_total
@@ -935,8 +978,10 @@ class AtsClient:
             len(self.cfg.witnesses),
         )
         loop = asyncio.get_running_loop()
-        prev_code: Optional[str] = None
-        prev_since_ts: int = int(time.time())
+        prev_code: Optional[str] = self._boot_code
+        prev_since_ts: int = self._boot_since_ts or int(time.time())
+        if prev_code is not None:
+            log.info("Восстановлен режим АВР после перезапуска: %s (с %s)", prev_code, prev_since_ts)
 
         while self._stop_event is not None and not self._stop_event.is_set():
             try:

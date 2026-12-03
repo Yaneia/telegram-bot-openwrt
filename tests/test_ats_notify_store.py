@@ -78,3 +78,40 @@ class AtsNotifyControlPlaneTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(r["ok"])
             r = await cp.execute_command(1001, {"action": "ats_channel_add", "chat_id": "bad"})
             self.assertEqual(r["status_code"], 400)
+
+
+class AtsStatePersistenceTests(unittest.TestCase):
+    def test_mode_and_since_survive_restart(self):
+        from tests._stubs import install_missing_stubs
+
+        install_missing_stubs()
+        from ats_client import AtsClient, AtsConfig
+
+        with tempfile.TemporaryDirectory() as d:
+            cfg = AtsConfig(state_file=os.path.join(d, "ats_state.json"))
+            c1 = AtsClient(cfg)
+            c1._last_state_code = "SOURCE_B"
+            c1._state_since_ts = 1_700_000_000
+            c1._enforced_total = 2
+            c1._save_persisted_state()
+            c1.close()
+
+            c2 = AtsClient(cfg)
+            self.assertEqual(c2._last_state_code, "SOURCE_B")
+            self.assertEqual(c2._state_since_ts, 1_700_000_000)
+            self.assertEqual(c2._boot_code, "SOURCE_B")
+            self.assertEqual(c2._boot_since_ts, 1_700_000_000)
+            self.assertEqual(c2._enforced_total, 2)
+            c2.close()
+
+    def test_no_state_file_means_in_memory(self):
+        from tests._stubs import install_missing_stubs
+
+        install_missing_stubs()
+        from ats_client import AtsClient, AtsConfig
+
+        c = AtsClient(AtsConfig())
+        self.assertIsNone(c._boot_code)
+        c._last_state_code = "SOURCE_A"
+        c._save_persisted_state()  # no-op without state_file
+        c.close()

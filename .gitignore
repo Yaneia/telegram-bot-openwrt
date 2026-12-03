@@ -10,3 +10,4 @@ whitelisted_users.txt
 rpc_epochs.json
 log/
 ats_notify.json
+ats_state.json
