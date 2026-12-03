@@ -1,0 +1,79 @@
+name: Auto Release (GitVersion)
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "README.md"
+      - "LICENSE"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: "github.actor != 'github-actions[bot]'"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup GitVersion
+        uses: gittools/actions/gitversion/setup@v5
+        with:
+          versionSpec: "7.x"
+
+      - name: Determine SemVer
+        id: gitversion
+        uses: gittools/actions/gitversion/execute@v5
+
+      - name: Check if tag already exists
+        id: tag_check
+        run: |
+          TAG="v${{ steps.gitversion.outputs.majorMinorPatch }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if git rev-parse "$TAG" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate release notes
+        if: steps.tag_check.outputs.exists == 'false'
+        run: |
+          NEW_TAG="${{ steps.tag_check.outputs.tag }}"
+          PREV_TAG=$(git describe --tags --abbrev=0 --match "v*" 2>/dev/null || true)
+
+          if [ -n "$PREV_TAG" ]; then
+            RANGE="${PREV_TAG}..HEAD"
+          else
+            RANGE="HEAD"
+          fi
+
+          {
+            echo "## What's Changed"
+            echo ""
+            COMMITS=$(git log "$RANGE" --no-merges --pretty=format:"* %s (%h)" || true)
+            if [ -n "$COMMITS" ]; then
+              echo "$COMMITS"
+            else
+              echo "* Maintenance release"
+            fi
+            echo ""
+            if [ -n "$PREV_TAG" ]; then
+              echo "**Full Changelog**: https://github.com/${{ github.repository }}/compare/${PREV_TAG}...${NEW_TAG}"
+            fi
+          } > release_notes.md
+          cat release_notes.md
+
+      - name: Create GitHub Release
+        if: steps.tag_check.outputs.exists == 'false'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag_check.outputs.tag }}
+          name: ${{ steps.tag_check.outputs.tag }}
+          body_path: release_notes.md
