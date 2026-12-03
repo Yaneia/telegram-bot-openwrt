@@ -71,7 +71,8 @@ ats:
   poll_interval_sec: 15                       # Background check interval on OpenWrt router
   notify_admins: true                         # Push Telegram alert on Source A <-> Source B transitions
   notify:                                     # Optional: also send the alert via ANOTHER bot to a chat/topic
-    bot_token: ""                             # Token of the other bot (must be a member of the chat)
+                                              # (more chats/topics + admin subscriptions are managed in the bot: /ats_notify)
+    bot_token: ""                             # Token of the other bot (must be a member of the chats)
     chat_id: ""                               # e.g. "-1001234567890"
     thread_id:                                # Optional topic (message_thread_id) in a forum chat
   witnesses:                                  # Rule 2: if ATS is offline & >=1 witness online -> Source B

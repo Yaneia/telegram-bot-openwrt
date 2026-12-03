@@ -18,6 +18,7 @@ from wakeonlan import send_magic_packet
 
 from adguard_client import AdGuardClient, AdGuardConfig, AdGuardError
 from ats_client import AtsClient, build_ats_config_from_settings_or_env
+from ats_notify_store import AtsNotifyStore, parse_channel
 from auth import AccessManager, verify_telegram_init_data
 from codec_utils import audit_log, parse_int, parse_verify_tls
 from control_plane import ControlPlane
@@ -158,6 +159,7 @@ class BotRuntime:
     webapp_server: WebAppServer
     rpc_verify_tls: Union[bool, str] = True
     rpc_bridge: Optional[ServerlessRpcBridge] = None
+    ats_notify: Optional[AtsNotifyStore] = None
     _seen_action_tokens: OrderedDict = field(default_factory=OrderedDict, repr=False)
     _action_token_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -860,6 +862,49 @@ def build_bot_application(runtime: BotRuntime):
 
         await update.message.reply_text("\n".join(lines))
 
+    def get_ats_store() -> AtsNotifyStore:
+        if runtime.ats_notify is None:
+            runtime.ats_notify = AtsNotifyStore(os.path.join(runtime.base_dir, "ats_notify.json"))
+        return runtime.ats_notify
+
+    def _fmt_channel(chat_id: Any, thread_id: Optional[int]) -> str:
+        return f"{chat_id}" + (f" (тред {thread_id})" if thread_id else "")
+
+    def build_ats_notify_menu(uid: int) -> Tuple[str, "InlineKeyboardMarkup"]:
+        store = get_ats_store()
+        cfg = runtime.ats.cfg if runtime.ats is not None else None
+        subscribed = store.is_subscribed(uid)
+        lines = [
+            "🔔 Уведомления АВР",
+            f"Ваша подписка: {'включена ✅' if subscribed else 'выключена 🔕'}",
+            "",
+            "📡 Каналы второго бота:",
+        ]
+        rows: List[List[Tuple[str, str]]] = [
+            [("🔕 Отписаться" if subscribed else "🔔 Подписаться", "ats_sub_toggle")]
+        ]
+        if cfg is not None and cfg.notify_chat_id:
+            lines.append(f"• {_fmt_channel(cfg.notify_chat_id, cfg.notify_thread_id)} — из settings.yaml")
+        channels = store.list_channels()
+        for i, c in enumerate(channels):
+            label = _fmt_channel(c["chat_id"], c.get("thread_id"))
+            lines.append(f"• {label}")
+            rows.append([(f"🗑 {label}", f"ats_chan_del:{i}")])
+        if len(lines) == 4:
+            lines.append("• не заданы")
+        if cfg is None or not cfg.notify_bot_token:
+            lines.append("")
+            lines.append("⚠️ Токен второго бота не задан (ats.notify.bot_token) — каналы не будут получать сообщения.")
+        rows.append([("➕ Добавить канал", "ats_chan_add")])
+        rows.append([("⬅️ Back", "menu_ats")])
+        return "\n".join(lines), create_reply_markup(rows)
+
+    async def cmd_ats_notify(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not await ensure_admin(update):
+            return
+        text, markup = build_ats_notify_menu(update.effective_user.id)
+        await update.message.reply_text(text, reply_markup=markup)
+
     async def cmd_ats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await ensure_admin(update):
             return
@@ -922,10 +967,54 @@ def build_bot_application(runtime: BotRuntime):
                 reply_markup=create_reply_markup(
                     [
                         [("🔄 Обновить", "menu_ats")],
+                        [("🔔 Уведомления", "menu_ats_notify")],
                         [("⬅️ Back", "menu_main")],
                     ]
                 ),
             )
+            return
+
+        if data == "menu_ats_notify":
+            if not await ensure_admin(update):
+                return
+            text, markup = build_ats_notify_menu(uid)
+            await q.edit_message_text(text, reply_markup=markup)
+            return
+
+        if data == "ats_sub_toggle":
+            if not await ensure_admin(update):
+                return
+            store = get_ats_store()
+            new_state = not store.is_subscribed(uid)
+            store.set_subscribed(uid, new_state)
+            audit_log(uid, "admin", "callback", "ats_subscribe", str(new_state), "ok")
+            text, markup = build_ats_notify_menu(uid)
+            await q.edit_message_text(text, reply_markup=markup)
+            return
+
+        if data == "ats_chan_add":
+            if not await ensure_admin(update):
+                return
+            context.user_data["awaiting_admin_action"] = "ats_chan_add"
+            await q.edit_message_text(
+                "Отправьте chat_id и (необязательно) номер треда через пробел, "
+                "например: -1001234567890 42\n(или /cancel).\n"
+                "Второй бот должен быть добавлен в этот чат.",
+                reply_markup=create_reply_markup([[("⬅️ Back", "menu_ats_notify")]]),
+            )
+            return
+
+        if data.startswith("ats_chan_del:"):
+            if not await ensure_admin(update):
+                return
+            try:
+                idx = int(data.split(":", 1)[1])
+            except ValueError:
+                idx = -1
+            removed = get_ats_store().remove_channel(idx)
+            audit_log(uid, "admin", "callback", "ats_chan_del", str(idx), "ok" if removed else "not_found")
+            text, markup = build_ats_notify_menu(uid)
+            await q.edit_message_text(text, reply_markup=markup)
             return
 
         if data == "menu_wifi":
@@ -1269,6 +1358,22 @@ def build_bot_application(runtime: BotRuntime):
             context.user_data.pop("awaiting_admin_action", None)
             return
 
+        if action == "ats_chan_add":
+            parsed = parse_channel(text)
+            if parsed is None:
+                await update.message.reply_text(
+                    "Формат: <chat_id> [thread_id], например -1001234567890 42 (или /cancel)."
+                )
+                return
+            chat_id, thread_id = parsed
+            added = get_ats_store().add_channel(chat_id, thread_id)
+            audit_log(update.effective_user.id, "admin", "chat_text", "ats_chan_add", chat_id, "ok" if added else "dup")
+            context.user_data.pop("awaiting_admin_action", None)
+            menu_text, markup = build_ats_notify_menu(update.effective_user.id)
+            prefix = "Канал добавлен ✅\n\n" if added else "Такой канал уже есть.\n\n"
+            await update.message.reply_text(prefix + menu_text, reply_markup=markup)
+            return
+
         target_uid = parse_int(text, min_val=1)
         if target_uid is None:
             await update.message.reply_text(
@@ -1327,7 +1432,11 @@ def build_bot_application(runtime: BotRuntime):
             f"{runtime.ats.format_transition_message(raw)}\n\n"
             f"⏱ Предыдущий режим ({old_label}) длился: {dur_str}"
         )
+        store = get_ats_store()
         for admin_id in sorted(runtime.admin_user_ids):
+            if not store.is_subscribed(admin_id):
+                log.info("Уведомление АВР пропущено для админа %s (отписан)", admin_id)
+                continue
             try:
                 await application.bot.send_message(chat_id=admin_id, text=text)
             except Exception as exc:
@@ -1336,21 +1445,30 @@ def build_bot_application(runtime: BotRuntime):
                 log.info("Уведомление АВР отправлено админу %s", admin_id)
 
         cfg = runtime.ats.cfg
-        if cfg.notify_bot_token and cfg.notify_chat_id:
+        targets: List[Tuple[str, Optional[int]]] = []
+        if cfg.notify_chat_id:
+            targets.append((cfg.notify_chat_id, cfg.notify_thread_id))
+        for c in store.list_channels():
+            t = (str(c["chat_id"]), c.get("thread_id"))
+            if t not in targets:
+                targets.append(t)
+        if cfg.notify_bot_token and targets:
             try:
                 async with Bot(token=cfg.notify_bot_token) as ext_bot:
-                    await ext_bot.send_message(
-                        chat_id=cfg.notify_chat_id,
-                        text=text,
-                        message_thread_id=cfg.notify_thread_id,
-                    )
-                log.info(
-                    "Уведомление АВР отправлено в чат %s (тред %s)",
-                    cfg.notify_chat_id,
-                    cfg.notify_thread_id,
-                )
+                    for chat_id, thread_id in targets:
+                        try:
+                            await ext_bot.send_message(
+                                chat_id=chat_id, text=text, message_thread_id=thread_id
+                            )
+                        except Exception as exc:
+                            log.warning(
+                                "Не удалось отправить уведомление АВР в чат %s (тред %s): %s",
+                                chat_id, thread_id, exc,
+                            )
+                        else:
+                            log.info("Уведомление АВР отправлено в чат %s (тред %s)", chat_id, thread_id)
             except Exception as exc:
-                log.warning("Не удалось отправить уведомление АВР в чат %s: %s", cfg.notify_chat_id, exc)
+                log.warning("Не удалось инициализировать второго бота для уведомлений АВР: %s", exc)
 
     async def _notify_admins_ecoflow_low(application: Application, data: Dict[str, Any]) -> None:
         text = "⚠️ Низкий заряд батареи!\n\n" + runtime.ecoflow.format_chat_message(data)
@@ -1413,6 +1531,7 @@ def build_bot_application(runtime: BotRuntime):
     app.add_handler(CommandHandler("listusers", cmd_listusers))
     app.add_handler(CommandHandler("dtek", cmd_dtek))
     app.add_handler(CommandHandler("ats", cmd_ats))
+    app.add_handler(CommandHandler("ats_notify", cmd_ats_notify))
     app.add_handler(CommandHandler("power", cmd_ats))
     app.add_handler(CommandHandler("ecoflow", cmd_ecoflow))
     app.add_handler(CommandHandler("delta2", cmd_ecoflow))
