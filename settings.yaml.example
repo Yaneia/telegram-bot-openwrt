@@ -4,6 +4,14 @@ admin_user_ids: []                            # Telegram user IDs with full admi
 # Telegram Mini App (WebApp) configuration
 # Default mode: 100% Serverless (ZERO open ports on the router!)
 # Host the static ./webapp folder on GitHub Pages / Cloudflare Pages and set static_url below.
+# Optional: rotating file log (default: enabled, <app dir>/log/bot.log). Bot tokens are redacted.
+logging:
+  enabled: true                               # false -> console only
+  dir: "log"                                  # relative to the app dir, or absolute path
+  level: "INFO"                               # DEBUG / INFO / WARNING / ERROR
+  max_bytes: 1048576                          # rotate at 1 MiB
+  backup_count: 3
+
 webapp:
   static_url: "https://<your-username>.github.io/telegram-bot-openwrt/"
   enabled: false                              # Keep false so NO HTTP port is opened on the router

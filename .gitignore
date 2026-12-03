@@ -8,3 +8,4 @@ venv/
 settings.yaml
 whitelisted_users.txt
 rpc_epochs.json
+log/

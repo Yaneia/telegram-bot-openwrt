@@ -556,3 +556,29 @@ class TestControlPlaneWebAppAndRuntime(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FileLoggingTests(unittest.TestCase):
+    def tearDown(self):
+        bot_main.setup_file_logging({"enabled": False}, ".")
+
+    def test_writes_log_and_redacts_token(self):
+        import logging
+
+        with tempfile.TemporaryDirectory() as d:
+            path = bot_main.setup_file_logging({"dir": "log"}, d)
+            self.assertEqual(path, os.path.join(d, "log", "bot.log"))
+            logging.getLogger("httpx").info(
+                "POST https://api.telegram.org/bot8003639749:AAEj1IVKvkisfjwpoKzVzCLBJqGfvAmAYME/getMe"
+            )
+            for h in logging.getLogger().handlers:
+                h.flush()
+            with open(path, encoding="utf-8") as f:
+                content = f.read()
+            self.assertIn("bot<redacted>", content)
+            self.assertNotIn("AAEj1IVKvkis", content)
+
+    def test_can_be_disabled(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(bot_main.setup_file_logging({"enabled": False}, d))
+            self.assertFalse(os.path.exists(os.path.join(d, "log")))

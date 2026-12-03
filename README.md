@@ -42,7 +42,7 @@ Push the repository to GitHub and enable **Settings → Pages → Build and depl
 Copy [`settings.yaml.example`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/settings.yaml.example) to `settings.yaml` and set:
 - `bot_token` and `admin_user_ids`
 - `webapp.static_url` (your GitHub Pages / Cloudflare Pages URL)
-- `routers`, and optional sections `adguard`, `unifi`, `dtek` (`enabled: true`), `wake_on_lan_hosts`, `ats` (can also load `ATS_IP`, `ATS_LOCAL_KEY`, `WITNESS_*` from `.env`), `ecoflow`.
+- `routers`, and optional sections `adguard`, `unifi`, `dtek` (`enabled: true`), `wake_on_lan_hosts`, `ats` (can also load `ATS_IP`, `ATS_LOCAL_KEY`, `WITNESS_*` from `.env`), `ecoflow`, `logging` (rotating file log in `log/bot.log`, disable with `logging.enabled: false`; bot tokens are redacted).
 
 Keep secrets private (`chmod 600 settings.yaml .env`) and never commit them.
 
@@ -53,6 +53,11 @@ python3 main.py
 ```
 
 Or install the provided `procd` service script from [`init/procd/telegram-bot-openwrt`](file:///Users/stuzo/Files/my/telegram-bot-openwrt/init/procd/telegram-bot-openwrt).
+
+> Run only **one** instance per bot token (either the procd service or a manual `python3 main.py`), otherwise Telegram returns `409 Conflict`.
+
+### Logging
+By default the bot also writes a rotating log to `log/bot.log` next to `settings.yaml` (1 MiB × 3 backups). Configure or disable it in the `logging:` section (`enabled`, `dir`, `level`, `max_bytes`, `backup_count`). Bot tokens in URLs are redacted. ATS alert delivery is logged per recipient (`Уведомление АВР отправлено ...` / `Не удалось отправить ...`), which helps to debug why an admin or the external chat did not receive an alert.
 
 *(Optional local server / browser development mode)*:
 ```bash

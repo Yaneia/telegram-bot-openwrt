@@ -6,7 +6,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
+import re
 import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
@@ -33,6 +35,66 @@ logging.basicConfig(
     level=logging.INFO,
 )
 log = logging.getLogger("bot")
+
+_TOKEN_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]{20,}")
+
+
+class _RedactTokenFilter(logging.Filter):
+    """Hide Telegram bot tokens that httpx puts into request URLs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+            if _TOKEN_RE.search(msg):
+                record.msg = _TOKEN_RE.sub("bot<redacted>", msg)
+                record.args = ()
+        except Exception:
+            pass
+        return True
+
+for _h in logging.getLogger().handlers:
+    _h.addFilter(_RedactTokenFilter())
+
+
+def setup_file_logging(cfg: Optional[Dict[str, Any]], base_dir: str) -> Optional[str]:
+    """
+    Rotating file log. Controlled by `logging:` in settings.yaml:
+      enabled (default true), dir (default <base_dir>/log), level (default INFO),
+      max_bytes (default 1 MiB), backup_count (default 3).
+    Returns the log file path, or None when disabled / not possible.
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    root = logging.getLogger()
+    for h in list(root.handlers):
+        if getattr(h, "_bot_file_handler", False):
+            root.removeHandler(h)
+            h.close()
+    if cfg.get("enabled", True) is False:
+        return None
+    log_dir = str(cfg.get("dir") or os.path.join(base_dir, "log"))
+    if not os.path.isabs(log_dir):
+        log_dir = os.path.join(base_dir, log_dir)
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+        path = os.path.join(log_dir, "bot.log")
+        handler = RotatingFileHandler(
+            path,
+            maxBytes=max(64 * 1024, int(cfg.get("max_bytes", 1024 * 1024))),
+            backupCount=max(0, int(cfg.get("backup_count", 3))),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        log.warning("File logging disabled (cannot open log dir): %s", exc)
+        return None
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s | %(levelname)-7s | %(name)s | %(message)s")
+    )
+    handler.setLevel(getattr(logging, str(cfg.get("level", "INFO")).upper(), logging.INFO))
+    handler.addFilter(_RedactTokenFilter())
+    handler._bot_file_handler = True  # type: ignore[attr-defined]
+    root.addHandler(handler)
+    log.info("File logging enabled: %s", path)
+    return path
 
 # ---------------- Paths & Settings ----------------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -256,6 +318,7 @@ def create_runtime(
     settings.setdefault("webapp", {})
 
     base_dir = os.path.dirname(os.path.abspath(settings_path)) if settings_path else BASE_DIR
+    setup_file_logging(settings.get("logging"), base_dir)
 
     adguard_cfg = settings.get("adguard")
     adguard: Optional[AdGuardClient] = None
@@ -1259,6 +1322,8 @@ def build_bot_application(runtime: BotRuntime):
                 await application.bot.send_message(chat_id=admin_id, text=text)
             except Exception as exc:
                 log.warning("Не удалось отправить уведомление АВР админу %s: %s", admin_id, exc)
+            else:
+                log.info("Уведомление АВР отправлено админу %s", admin_id)
 
         cfg = runtime.ats.cfg
         if cfg.notify_bot_token and cfg.notify_chat_id:
@@ -1269,6 +1334,11 @@ def build_bot_application(runtime: BotRuntime):
                         text=text,
                         message_thread_id=cfg.notify_thread_id,
                     )
+                log.info(
+                    "Уведомление АВР отправлено в чат %s (тред %s)",
+                    cfg.notify_chat_id,
+                    cfg.notify_thread_id,
+                )
             except Exception as exc:
                 log.warning("Не удалось отправить уведомление АВР в чат %s: %s", cfg.notify_chat_id, exc)
 
