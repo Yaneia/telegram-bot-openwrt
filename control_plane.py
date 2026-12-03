@@ -7,6 +7,7 @@ from wakeonlan import send_magic_packet
 
 from adguard_client import AdGuardClient, AdGuardError
 from ats_client import AtsClient
+from ats_notify_store import AtsNotifyStore, parse_channel
 from auth import AccessManager
 from codec_utils import audit_log, normalize_mac, parse_int, sanitize_hostname, validate_safe_id
 from dtek_client import DtekClient
@@ -35,6 +36,7 @@ class ControlPlane:
         dtek: Optional[DtekClient] = None,
         ats: Optional[AtsClient] = None,
         ecoflow: Optional[EcoflowClient] = None,
+        ats_notify: Optional[AtsNotifyStore] = None,
         rpc_creds: Optional[Dict[str, Any]] = None,
         rpc_creds_provider: Optional[Callable[[int], Optional[Dict[str, Any]]]] = None,
     ):
@@ -49,6 +51,7 @@ class ControlPlane:
         self.dtek = dtek
         self.ats = ats
         self.ecoflow = ecoflow
+        self.ats_notify = ats_notify
         self.rpc_creds = rpc_creds
         self.rpc_creds_provider = rpc_creds_provider
 
@@ -280,6 +283,23 @@ class ControlPlane:
         except Exception as e:
             return {"configured": True, "ok": False, "error": str(e)}
 
+    def ats_notify_section(self, user_id: int) -> Optional[Dict[str, Any]]:
+        """Compact ATS alert settings for admins: sub (own subscription), ch ([chat, thread, static]), tok."""
+        if self.ats_notify is None or self.ats is None or not self.ats.cfg.enabled:
+            return None
+        cfg = self.ats.cfg
+        channels: List[List[Any]] = []
+        if cfg.notify_chat_id:
+            channels.append([cfg.notify_chat_id, cfg.notify_thread_id, 1])
+        for c in self.ats_notify.list_channels():
+            if [c["chat_id"], c.get("thread_id"), 1] not in channels:
+                channels.append([c["chat_id"], c.get("thread_id"), 0])
+        return {
+            "sub": self.ats_notify.is_subscribed(user_id),
+            "ch": channels,
+            "tok": bool(cfg.notify_bot_token),
+        }
+
     async def build_snapshot(
         self,
         user_id: int,
@@ -343,6 +363,9 @@ class ControlPlane:
             snapshot.update(net_data)
             snapshot["dtek"] = dtek_data
             snapshot["admin_users"] = self.access.list_users()
+            ats_notify = self.ats_notify_section(user_id)
+            if ats_notify is not None:
+                snapshot["ats_notify"] = ats_notify
 
         return snapshot
 
@@ -392,6 +415,33 @@ class ControlPlane:
                 return _ok("🔴 АВР и фазы ниже офлайн")
             except Exception as e:
                 return _err(500, f"❌ Ошибка опроса АВР: {e}")
+
+        if action in ("ats_notify_toggle", "ats_channel_add", "ats_channel_del"):
+            if not is_admin:
+                return _err(403, "⛔ Только для администраторов.")
+            if self.ats_notify is None or self.ats is None or not self.ats.cfg.enabled:
+                return _err(400, "⚠️ АВР не настроен.")
+            if action == "ats_notify_toggle":
+                wanted = payload.get("subscribed")
+                new_state = (not self.ats_notify.is_subscribed(user_id)) if wanted is None else bool(wanted)
+                self.ats_notify.set_subscribed(user_id, new_state)
+                audit_log(user_id, role, source, "ats_subscribe", str(new_state), "ok")
+                return _ok("🔔 Уведомления АВР включены." if new_state else "🔕 Уведомления АВР выключены.")
+            raw_chat = payload.get("chat_id")
+            raw_thread = payload.get("thread_id")
+            parsed = parse_channel(f"{raw_chat if raw_chat is not None else ''} {raw_thread or ''}".strip())
+            if parsed is None:
+                return _err(400, "⚠️ Некорректный chat_id или thread_id.")
+            chat_id, thread_id = parsed
+            if action == "ats_channel_add":
+                added = self.ats_notify.add_channel(chat_id, thread_id)
+                audit_log(user_id, role, source, "ats_chan_add", chat_id, "ok" if added else "dup")
+                return _ok("✅ Канал добавлен." if added else "⚠️ Такой канал уже есть.")
+            removed = self.ats_notify.remove_channel_by(chat_id, thread_id)
+            audit_log(user_id, role, source, "ats_chan_del", chat_id, "ok" if removed else "not_found")
+            if removed:
+                return _ok("🗑️ Канал удалён.")
+            return _err(404, "⚠️ Канал не найден (канал из settings.yaml удаляется только в конфиге).")
 
         if action == "ecoflow_check":
             if self.ecoflow is None or not self.ecoflow.cfg.enabled:

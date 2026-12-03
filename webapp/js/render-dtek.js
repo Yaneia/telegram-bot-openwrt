@@ -1,6 +1,69 @@
 import { $, escapeHtml, REGION_LABELS, state } from "./state.js";
+import { dispatchAction } from "./transport.js";
+
+export function renderAtsNotify() {
+  const card = $("ats-notify-card");
+  const n = state.atsNotify;
+  if (!card) return;
+  if (!n || !(state.user && state.user.is_admin)) {
+    card.hidden = true;
+    return;
+  }
+  card.hidden = false;
+
+  const toggleBtn = $("ats-notify-toggle-btn");
+  toggleBtn.textContent = n.sub ? "🔕 Отписаться" : "🔔 Подписаться";
+  toggleBtn.className = `btn btn-sm ${n.sub ? "btn-danger-soft" : "btn-primary"}`;
+  $("ats-notify-subtitle").textContent = n.sub
+    ? "Вы подписаны на уведомления АВР"
+    : "Вы не подписаны на уведомления АВР";
+  toggleBtn.onclick = () => dispatchAction({ action: "ats_notify_toggle", subscribed: !n.sub });
+
+  $("ats-notify-warning").hidden = Boolean(n.tok);
+
+  const list = $("ats-notify-channels");
+  const channels = n.ch || [];
+  if (!channels.length) {
+    list.innerHTML = `<div class="item-meta">Каналы второго бота не заданы</div>`;
+  } else {
+    list.innerHTML = channels
+      .map(([chat, thread, isStatic], i) => {
+        const thr = thread ? ` • тред ${escapeHtml(thread)}` : "";
+        const action = isStatic
+          ? `<span class="status-badge status-neutral">settings.yaml</span>`
+          : `<button class="btn btn-sm btn-danger-soft" data-ats-ch-del="${i}">Удалить</button>`;
+        return `
+          <div class="list-item">
+            <div class="list-item-row">
+              <div class="item-title"><code>${escapeHtml(chat)}</code><span class="item-meta">${thr}</span></div>
+              ${action}
+            </div>
+          </div>`;
+      })
+      .join("");
+    list.querySelectorAll("[data-ats-ch-del]").forEach((btn) => {
+      btn.onclick = () => {
+        const [chat, thread] = channels[Number(btn.dataset.atsChDel)];
+        dispatchAction({ action: "ats_channel_del", chat_id: String(chat), thread_id: thread || null });
+      };
+    });
+  }
+
+  $("ats-channel-form").onsubmit = (e) => {
+    e.preventDefault();
+    const chatEl = $("ats-channel-chat-input");
+    const thrEl = $("ats-channel-thread-input");
+    const chat = chatEl.value.trim();
+    const thr = thrEl.value.trim();
+    if (!chat) return;
+    chatEl.value = "";
+    thrEl.value = "";
+    dispatchAction({ action: "ats_channel_add", chat_id: chat, thread_id: thr ? Number(thr) : null });
+  };
+}
 
 export function renderDtek() {
+  renderAtsNotify();
   const d = state.dtek;
   const badge = $("dtek-status-badge");
   const sub = $("dtek-summary-subtitle");

@@ -100,6 +100,15 @@ class AtsNotifyStore:
             self._save()
             return True
 
+    def remove_channel_by(self, chat_id: str, thread_id: Optional[int]) -> bool:
+        with self._lock:
+            for i, c in enumerate(self._channels):
+                if c["chat_id"] == chat_id and c.get("thread_id") == thread_id:
+                    self._channels.pop(i)
+                    self._save()
+                    return True
+            return False
+
     def remove_channel(self, index: int) -> bool:
         with self._lock:
             if 0 <= index < len(self._channels):

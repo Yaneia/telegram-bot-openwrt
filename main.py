@@ -437,6 +437,7 @@ def create_runtime(
     }
 
     executor = ThreadPoolExecutor(max_workers=8)
+    ats_notify_store = AtsNotifyStore(os.path.join(base_dir, "ats_notify.json"))
     control_plane = ControlPlane(
         access=access_manager,
         router_clients=router_clients,
@@ -448,6 +449,7 @@ def create_runtime(
         dtek=dtek,
         ats=ats,
         ecoflow=ecoflow,
+        ats_notify=ats_notify_store,
         rpc_creds_provider=_rpc_creds_for_user,
     )
     raw_origins = webapp_cfg.get("allowed_origins") or []
@@ -489,6 +491,7 @@ def create_runtime(
         unifi=unifi,
         dtek=dtek,
         ats=ats,
+        ats_notify=ats_notify_store,
         ecoflow=ecoflow,
         webapp_static_url=raw_static_url,
         webapp_local_server_enabled=webapp_local_server_enabled,

@@ -280,6 +280,42 @@
 
     <!-- MINI APP 2C: DTEK OUTAGE BOT ANALYTICS -->
     <main id="screen-dtek" class="screen" hidden>
+      <!-- ATS alert settings (admins) -->
+      <section class="card" id="ats-notify-card" hidden>
+        <div class="card-header">
+          <div class="card-title-group">
+            <span class="section-icon">🔔</span>
+            <div>
+              <h2 class="card-title">Уведомления АВР</h2>
+              <p class="card-subtitle" id="ats-notify-subtitle">Подписка и каналы второго бота</p>
+            </div>
+          </div>
+          <button type="button" class="btn btn-sm" id="ats-notify-toggle-btn">—</button>
+        </div>
+        <div id="ats-notify-warning" class="item-meta" hidden>
+          ⚠️ Токен второго бота не задан (ats.notify.bot_token) — каналы не получат сообщения.
+        </div>
+        <div id="ats-notify-channels" class="stack-list"></div>
+        <form id="ats-channel-form" class="inline-form">
+          <input
+            type="text"
+            id="ats-channel-chat-input"
+            class="input-field"
+            placeholder="chat_id (например, -1001234567890)"
+            required
+          />
+          <input
+            type="text"
+            inputmode="numeric"
+            pattern="[0-9]*"
+            id="ats-channel-thread-input"
+            class="input-field"
+            placeholder="тред (необязательно)"
+          />
+          <button type="submit" class="btn btn-primary">＋ Канал</button>
+        </form>
+      </section>
+
       <!-- Audience & Activity Card -->
       <section class="card">
         <div class="card-header">

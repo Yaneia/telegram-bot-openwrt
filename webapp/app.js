@@ -70,6 +70,7 @@ function applySnapshotToState(snap, opts = {}) {
     }
   }
   if (snap.dtek !== undefined) state.dtek = snap.dtek;
+  if (snap.routers !== undefined) state.atsNotify = snap.ats_notify || null;
   if (snap.admin_users !== undefined) {
     state.adminUsers = snap.admin_users || [];
     state.adminUsersSyncFailed = false;
@@ -79,7 +80,7 @@ function applySnapshotToState(snap, opts = {}) {
   if (state.user && state.user.is_admin && snap.routers !== undefined) {
     state.scopedApp = null;
     $("nav-tab-network").hidden = false;
-    $("nav-tab-dtek").hidden = !(state.dtek && state.dtek.configured);
+    $("nav-tab-dtek").hidden = !((state.dtek && state.dtek.configured) || state.atsNotify);
     $("nav-tab-admin").hidden = false;
     $("bottom-nav").hidden = false;
   }
@@ -313,6 +314,7 @@ function applyUserRoleAndBoot(initialTab) {
     $("nav-tab-network").hidden = false;
     const dtekEnabled = Boolean(
       (state.dtek && state.dtek.configured) ||
+      state.atsNotify ||
       (!state.serverless && state.availableApps.includes("dtek"))
     );
     $("nav-tab-dtek").hidden = !dtekEnabled;
@@ -374,6 +376,7 @@ async function bootstrap() {
       state.wolHosts = snapshot.wol_hosts || [];
       state.unifi = snapshot.unifi || null;
       state.dtek = snapshot.dtek || null;
+      state.atsNotify = snapshot.ats_notify || null;
       state.adminUsers = snapshot.admin_users !== undefined ? snapshot.admin_users : null;
       state.adminUsersSyncFailed = false;
       applyUserRoleAndBoot(initialTab);

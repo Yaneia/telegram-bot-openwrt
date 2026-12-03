@@ -38,3 +38,43 @@ class AtsNotifyStoreTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AtsNotifyControlPlaneTests(unittest.IsolatedAsyncioTestCase):
+    async def test_admin_actions_and_snapshot_section(self):
+        from tests._stubs import install_missing_stubs
+
+        install_missing_stubs()
+        from ats_client import AtsConfig
+        from auth import AccessManager
+        from control_plane import ControlPlane
+
+        class _Ats:
+            cfg = AtsConfig(notify_bot_token="t", notify_chat_id="-100cfg", notify_thread_id=7)
+
+        with tempfile.TemporaryDirectory() as d:
+            wl = os.path.join(d, "wl.txt")
+            open(wl, "w").write("2002\n")
+            access = AccessManager(wl, admin_user_ids={1001})
+            cp = ControlPlane(
+                access=access,
+                router_clients={},
+                ats=_Ats(),
+                ats_notify=AtsNotifyStore(os.path.join(d, "n.json")),
+            )
+            r = await cp.execute_command(1001, {"action": "ats_channel_add", "chat_id": "-100500", "thread_id": 9})
+            self.assertTrue(r["ok"])
+            r = await cp.execute_command(1001, {"action": "ats_channel_add", "chat_id": "-100500", "thread_id": 9})
+            self.assertIn("уже", r["message"])
+            r = await cp.execute_command(1001, {"action": "ats_notify_toggle"})
+            self.assertTrue(r["ok"])
+            sec = cp.ats_notify_section(1001)
+            self.assertFalse(sec["sub"])
+            self.assertTrue(sec["tok"])
+            self.assertEqual(sec["ch"], [["-100cfg", 7, 1], ["-100500", 9, 0]])
+            r = await cp.execute_command(2002, {"action": "ats_channel_del", "chat_id": "-100500", "thread_id": 9})
+            self.assertEqual(r["status_code"], 403)
+            r = await cp.execute_command(1001, {"action": "ats_channel_del", "chat_id": "-100500", "thread_id": 9})
+            self.assertTrue(r["ok"])
+            r = await cp.execute_command(1001, {"action": "ats_channel_add", "chat_id": "bad"})
+            self.assertEqual(r["status_code"], 400)

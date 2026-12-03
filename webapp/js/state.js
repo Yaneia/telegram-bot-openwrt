@@ -20,6 +20,7 @@ export const state = {
   wolHosts: [],
   unifi: null,
   dtek: null,
+  atsNotify: null,
   adminUsers: [],
   adminUsersSyncFailed: false,
 };
