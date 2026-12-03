@@ -734,6 +734,42 @@ def build_bot_application(runtime: BotRuntime):
                 reply_markup=build_inline_menu_markup(user.id, tokens),
             )
 
+    async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        uid = update.effective_user.id if update.effective_user else None
+        lines = [
+            "ℹ️ Команды бота",
+            "",
+            "Для всех:",
+            "/help — это сообщение",
+            "/get_user_id (/getuserid) — показать свой Telegram ID (нужен, чтобы вас добавили в доступ)",
+        ]
+        if runtime.access_manager.is_authorized(uid):
+            lines += [
+                "",
+                "Для авторизованных:",
+                "/start — главное меню и кнопки мини-приложений",
+                "/app — обновить кнопки пульта (мини-приложения)",
+                "/ecoflow (/delta2) — состояние батареи EcoFlow Delta2",
+                "/cancel — отменить ввод, который бот ждёт от вас",
+            ]
+        if runtime.access_manager.is_admin(uid):
+            lines += [
+                "",
+                "Только для админов:",
+                "/ats (/power) — статус АВР: активный ввод (DTEK / УК), фазы и нагрузка",
+                "/ats_notify — подписка на уведомления АВР и каналы второго бота "
+                "(то же есть на вкладке DTEK в мини-приложении)",
+                "/dtek — статистика DTEK-бота: пользователи, активность, очереди, кэш",
+                "/adduser <user_id> — добавить пользователя в белый список",
+                "/userdel <user_id> — удалить пользователя из белого списка",
+                "/listusers — список пользователей с доступом",
+            ]
+        lines += [
+            "",
+            "Остальное (гостевой Wi-Fi, AdGuard, WOL, UniFi, роутеры) — через кнопки меню /start и мини-приложение.",
+        ]
+        await update.message.reply_text("\n".join(lines))
+
     async def cmd_app(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await ensure_authorized(update):
             return
@@ -1526,6 +1562,7 @@ def build_bot_application(runtime: BotRuntime):
     )
 
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("app", cmd_app))
     app.add_handler(CommandHandler("get_user_id", cmd_get_user_id))
     app.add_handler(CommandHandler("getuserid", cmd_get_user_id))

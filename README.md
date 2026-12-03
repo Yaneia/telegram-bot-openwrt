@@ -66,6 +66,9 @@ TMA_DEV_MODE=1 python3 main.py --webapp-only
 
 ---
 
+## Bot commands
+`/help` shows the list for your role. Summary: `/start`, `/app`, `/help`, `/get_user_id`, `/ecoflow` (`/delta2`), `/cancel` for authorized users; admins also get `/ats` (`/power`), `/ats_notify`, `/dtek`, `/adduser <id>`, `/userdel <id>`, `/listusers`.
+
 ## Testing
 ```bash
 python3 -m unittest discover -s tests -v
