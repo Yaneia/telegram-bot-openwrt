@@ -110,6 +110,23 @@ def _pick_metric(metrics: Dict[str, float], exact_candidates: Tuple[str, ...], s
     return None
 
 
+def _pick_valid_remain(
+    metrics: Dict[str, float],
+    exact_candidates: Tuple[str, ...],
+    suffix_candidates: Tuple[str, ...] = (),
+) -> Optional[float]:
+    """Return the first remaining-time metric strictly within (0, 60000) minutes."""
+    for cand in exact_candidates:
+        val = metrics.get(cand)
+        if val is not None and 0 < val < 60000:
+            return val
+    for suf in suffix_candidates:
+        for k, val in metrics.items():
+            if k.endswith(suf) and 0 < val < 60000:
+                return val
+    return None
+
+
 class EcoflowClient:
     """Client for reading EcoFlow Delta 2 (+ Extra Battery) metrics from go-ecoflow-exporter."""
 
@@ -130,7 +147,7 @@ class EcoflowClient:
             except Exception:
                 pass
 
-    def fetch_sync(self, force: bool = False, max_age_sec: float = 10.0) -> Dict[str, Any]:
+    def fetch_sync(self, force: bool = False, max_age_sec: float = 3.0) -> Dict[str, Any]:
         with self._lock:
             now_m = time.monotonic()
             if (
@@ -205,23 +222,6 @@ class EcoflowClient:
             ("_watts_out_sum", "_output_watts"),
         )
 
-        remain_min = _pick_metric(
-            metrics,
-            ("ecoflow_pd_remain_time", "ecoflow_remain_time"),
-            ("_pd_remain_time", "_remain_time"),
-        )
-        if remain_min is None:
-            if (in_w or 0) > (out_w or 0):
-                remain_min = _pick_metric(metrics, ("ecoflow_ems_chg_remain_time",), ("_chg_remain_time",))
-            else:
-                remain_min = _pick_metric(metrics, ("ecoflow_ems_dsg_remain_time",), ("_dsg_remain_time",))
-
-        temp_c = _pick_metric(
-            metrics,
-            ("ecoflow_bms_master_temp", "ecoflow_bms_bms_status_temp", "ecoflow_inv_out_temp"),
-            ("_bms_master_temp", "_bms_status_temp"),
-        )
-
         in_val = int(round(in_w)) if in_w is not None else 0
         out_val = int(round(out_w)) if out_w is not None else 0
         if in_val > out_val and in_val > 5:
@@ -230,6 +230,40 @@ class EcoflowClient:
             state = "discharging"
         else:
             state = "idle"
+
+        if state == "charging":
+            remain_min = _pick_valid_remain(
+                metrics,
+                ("ecoflow_ems_chg_remain_time", "ecoflow_bms_ems_status_chg_remain_time"),
+                ("_chg_remain_time",),
+            )
+        elif state == "discharging":
+            remain_min = _pick_valid_remain(
+                metrics,
+                ("ecoflow_ems_dsg_remain_time", "ecoflow_bms_ems_status_dsg_remain_time"),
+                ("_dsg_remain_time",),
+            )
+        else:
+            remain_min = None
+
+        if remain_min is None:
+            remain_min = _pick_valid_remain(
+                metrics,
+                ("ecoflow_pd_remain_time", "ecoflow_remain_time"),
+                ("_pd_remain_time",),
+            )
+        if remain_min is None and state == "idle":
+            remain_min = _pick_valid_remain(
+                metrics,
+                ("ecoflow_ems_dsg_remain_time", "ecoflow_bms_ems_status_dsg_remain_time"),
+                ("_dsg_remain_time",),
+            )
+
+        temp_c = _pick_metric(
+            metrics,
+            ("ecoflow_bms_master_temp", "ecoflow_bms_bms_status_temp", "ecoflow_inv_out_temp"),
+            ("_bms_master_temp", "_bms_status_temp"),
+        )
 
         rem_val = int(round(remain_min)) if remain_min is not None and 0 < remain_min < 60000 else None
 
@@ -252,7 +286,7 @@ class EcoflowClient:
 
     def get_miniapp_snapshot(self, force: bool = False) -> Dict[str, Any]:
         try:
-            data = self.fetch_sync(force=force, max_age_sec=12.0)
+            data = self.fetch_sync(force=force, max_age_sec=3.0)
             return {"configured": True, "ok": True, **data}
         except Exception as exc:
             return {"configured": True, "ok": False, "name": self.cfg.name, "error": str(exc)}
@@ -341,6 +375,6 @@ class EcoflowClient:
                 log.debug("EcoFlow background poll skipped: %s", exc)
 
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=30.0)
+                await asyncio.wait_for(self._stop_event.wait(), timeout=15.0)
             except asyncio.TimeoutError:
                 pass

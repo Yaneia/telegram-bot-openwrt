@@ -129,16 +129,18 @@ export async function executeRpcCommand(cmdPayload, options = {}) {
     return false;
   }
   const silent = Boolean(options.silent);
+  const noSpinner = Boolean(options.noSpinner);
   const rpcUid = Number((state.rpc && state.rpc.uid) || 0);
   const isV2Auth = Boolean(rpcUid > 0 && String(state.rpc.key || "").length >= 64);
   const isAeadAuth = Boolean(isV2Auth && state.rpc.alg === "a256gcm");
 
   const mySeq = ++rpcSeqCounter;
-  if (!silent || (cmdPayload && cmdPayload.action !== "get_state")) {
+  const isReadAction = cmdPayload && (cmdPayload.action === "get_state" || cmdPayload.action === "refresh_state");
+  if (!silent || !isReadAction) {
     latestMutationSeq = mySeq;
   }
 
-  const refreshBtn = $("refresh-btn");
+  const refreshBtn = !noSpinner ? $("refresh-btn") : null;
   if (refreshBtn) refreshBtn.classList.add("spinning");
   if (!silent) {
     haptic("light");

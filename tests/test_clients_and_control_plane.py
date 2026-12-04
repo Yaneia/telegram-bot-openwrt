@@ -173,6 +173,56 @@ class TestClientRefactoring(unittest.TestCase):
         self.assertEqual(ats.poll_sync(force=False)["active_source"], "A")
         ats.close()
 
+    def test_ecoflow_remain_time_discharging_vs_charging(self):
+        class _FakeResp:
+            def __init__(self, text):
+                self.text = text
+
+            def raise_for_status(self):
+                pass
+
+        ef = EcoflowClient(EcoflowConfig(enabled=True, name="Delta2"))
+
+        # Discharging with chg_remain_time=0 and pd_remain_time=0 must pick dsg_remain_time
+        prom_dsg = "\n".join([
+            'ecoflow_bms_ems_status_f32_lcd_show_soc{device="D2"} 94',
+            'ecoflow_pd_watts_in_sum{device="D2"} 64',
+            'ecoflow_pd_watts_out_sum{device="D2"} 101',
+            'ecoflow_pd_remain_time{device="D2"} 0',
+            'ecoflow_bms_ems_status_chg_remain_time{device="D2"} 0',
+            'ecoflow_bms_ems_status_dsg_remain_time{device="D2"} 420',
+        ])
+        ef._session.get = lambda *a, **kw: _FakeResp(prom_dsg)
+        dsg_data = ef.fetch_sync(force=True)
+        self.assertEqual(dsg_data["state"], "discharging")
+        self.assertEqual(dsg_data["remain_min"], 420)
+
+        # Charging must pick chg_remain_time even if dsg_remain_time is present
+        prom_chg = "\n".join([
+            'ecoflow_bms_ems_status_f32_lcd_show_soc{device="D2"} 50',
+            'ecoflow_pd_watts_in_sum{device="D2"} 300',
+            'ecoflow_pd_watts_out_sum{device="D2"} 50',
+            'ecoflow_bms_ems_status_chg_remain_time{device="D2"} 95',
+            'ecoflow_bms_ems_status_dsg_remain_time{device="D2"} 0',
+        ])
+        ef._session.get = lambda *a, **kw: _FakeResp(prom_chg)
+        chg_data = ef.fetch_sync(force=True)
+        self.assertEqual(chg_data["state"], "charging")
+        self.assertEqual(chg_data["remain_min"], 95)
+
+        # Fallback to ecoflow_pd_remain_time when ems_*_remain_time is absent
+        prom_pd = "\n".join([
+            'ecoflow_pd_soc{device="D2"} 60',
+            'ecoflow_pd_watts_in_sum{device="D2"} 0',
+            'ecoflow_pd_watts_out_sum{device="D2"} 120',
+            'ecoflow_pd_remain_time{device="D2"} 310',
+        ])
+        ef._session.get = lambda *a, **kw: _FakeResp(prom_pd)
+        pd_data = ef.fetch_sync(force=True)
+        self.assertEqual(pd_data["state"], "discharging")
+        self.assertEqual(pd_data["remain_min"], 310)
+        ef.close()
+
     def test_dtek_skips_malformed_recent_user_row(self):
         tf = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
         db_path = tf.name

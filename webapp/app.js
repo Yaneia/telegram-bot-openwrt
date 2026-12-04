@@ -35,6 +35,10 @@ if (tg) {
   tg.expand();
 }
 
+let autoRefreshTimer = null;
+let autoRefreshInFlight = false;
+let lastHomeRefreshMs = 0;
+
 function renderActiveTab() {
   if (state.activeTab === "home") renderHome();
   else if (state.activeTab === "network") renderNetwork();
@@ -51,6 +55,7 @@ function applySnapshotToState(snap, opts = {}) {
     if (snap.adguard !== undefined) state.adguard = snap.adguard;
     if (snap.ats !== undefined) state.ats = snap.ats;
     if (snap.ecoflow !== undefined) state.ecoflow = snap.ecoflow;
+    lastHomeRefreshMs = Date.now();
   }
   if (snap.routers !== undefined) state.routers = snap.routers || [];
   if (snap.wol_hosts !== undefined) state.wolHosts = snap.wol_hosts || [];
@@ -154,6 +159,7 @@ async function refreshCurrentTab(manualTrigger = false) {
         }
       }
       renderHome();
+      lastHomeRefreshMs = Date.now();
     } else if (state.activeTab === "network") {
       const res = await apiCall("/api/network");
       state.routers = res.routers || [];
@@ -174,6 +180,60 @@ async function refreshCurrentTab(manualTrigger = false) {
   } finally {
     refreshBtn.classList.remove("spinning");
   }
+}
+
+async function silentHomeRefresh() {
+  if (
+    autoRefreshInFlight ||
+    !state.user ||
+    !state.user.is_authorized ||
+    state.activeTab !== "home" ||
+    document.visibilityState !== "visible"
+  ) {
+    return;
+  }
+  autoRefreshInFlight = true;
+  try {
+    if (state.serverless) {
+      if (state.rpc && state.rpc.topic && state.rpc.key) {
+        await executeRpcCommand(
+          { action: "refresh_state", tab: "home" },
+          { silent: true, noSpinner: true }
+        );
+      }
+    } else {
+      const res = await apiCall("/api/home");
+      state.wifi = res.wifi;
+      state.adguard = res.adguard;
+      if (res.ats !== undefined) state.ats = res.ats;
+      if (res.ecoflow !== undefined) state.ecoflow = res.ecoflow;
+      if (res.unifi !== undefined) {
+        if (state.unifi && state.unifi.devices && res.unifi && res.unifi.devices === undefined) {
+          state.unifi = Object.assign({}, state.unifi, res.unifi, {
+            devices: state.unifi.devices,
+          });
+        } else {
+          state.unifi = res.unifi;
+        }
+      }
+      lastHomeRefreshMs = Date.now();
+      if (state.activeTab === "home") renderHome();
+    }
+  } catch (_) {
+    // Silent background poll: ignore transient failures
+  } finally {
+    autoRefreshInFlight = false;
+  }
+}
+
+function startHomeAutoRefresh() {
+  if (autoRefreshTimer) return;
+  autoRefreshTimer = setInterval(silentHomeRefresh, 15000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && Date.now() - lastHomeRefreshMs > 5000) {
+      silentHomeRefresh();
+    }
+  });
 }
 
 function bindStaticEvents() {
@@ -325,6 +385,7 @@ function applyUserRoleAndBoot(initialTab) {
   }
 
   switchTab(initialTab);
+  startHomeAutoRefresh();
 }
 
 async function bootstrap() {
