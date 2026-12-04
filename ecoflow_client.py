@@ -231,33 +231,37 @@ class EcoflowClient:
         else:
             state = "idle"
 
-        if state == "charging":
-            remain_min = _pick_valid_remain(
-                metrics,
-                ("ecoflow_ems_chg_remain_time", "ecoflow_bms_ems_status_chg_remain_time"),
-                ("_chg_remain_time",),
-            )
-        elif state == "discharging":
-            remain_min = _pick_valid_remain(
-                metrics,
-                ("ecoflow_ems_dsg_remain_time", "ecoflow_bms_ems_status_dsg_remain_time"),
-                ("_dsg_remain_time",),
-            )
-        else:
-            remain_min = None
+        pd_remain = _pick_metric(
+            metrics,
+            ("ecoflow_pd_remain_time", "ecoflow_remain_time"),
+            ("_pd_remain_time",),
+        )
+        remain_min: Optional[float] = None
+        if pd_remain is not None and 0 < abs(pd_remain) < 60000:
+            if state == "discharging" or (pd_remain < 0 and state != "charging"):
+                remain_min = abs(pd_remain)
+            elif state == "charging" and pd_remain > 0:
+                remain_min = pd_remain
 
         if remain_min is None:
-            remain_min = _pick_valid_remain(
-                metrics,
-                ("ecoflow_pd_remain_time", "ecoflow_remain_time"),
-                ("_pd_remain_time",),
-            )
-        if remain_min is None and state == "idle":
-            remain_min = _pick_valid_remain(
-                metrics,
-                ("ecoflow_ems_dsg_remain_time", "ecoflow_bms_ems_status_dsg_remain_time"),
-                ("_dsg_remain_time",),
-            )
+            if state == "charging":
+                remain_min = _pick_valid_remain(
+                    metrics,
+                    ("ecoflow_ems_chg_remain_time", "ecoflow_bms_ems_status_chg_remain_time"),
+                    ("_chg_remain_time",),
+                )
+            elif state == "discharging":
+                remain_min = _pick_valid_remain(
+                    metrics,
+                    ("ecoflow_ems_dsg_remain_time", "ecoflow_bms_ems_status_dsg_remain_time"),
+                    ("_dsg_remain_time",),
+                )
+            elif state == "idle":
+                remain_min = _pick_valid_remain(
+                    metrics,
+                    ("ecoflow_ems_dsg_remain_time", "ecoflow_bms_ems_status_dsg_remain_time"),
+                    ("_dsg_remain_time",),
+                )
 
         temp_c = _pick_metric(
             metrics,

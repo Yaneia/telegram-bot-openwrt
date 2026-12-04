@@ -210,6 +210,20 @@ class TestClientRefactoring(unittest.TestCase):
         self.assertEqual(chg_data["state"], "charging")
         self.assertEqual(chg_data["remain_min"], 95)
 
+        # Negative pd_remain_time during discharge (EcoFlow protocol) must take priority over ems_dsg_remain_time
+        prom_neg_pd = "\n".join([
+            'ecoflow_bms_ems_status_f32_lcd_show_soc{device="D2"} 94',
+            'ecoflow_pd_watts_in_sum{device="D2"} 64',
+            'ecoflow_pd_watts_out_sum{device="D2"} 101',
+            'ecoflow_pd_remain_time{device="D2"} -583',
+            'ecoflow_bms_ems_status_chg_remain_time{device="D2"} 0',
+            'ecoflow_bms_ems_status_dsg_remain_time{device="D2"} 5880',
+        ])
+        ef._session.get = lambda *a, **kw: _FakeResp(prom_neg_pd)
+        neg_pd_data = ef.fetch_sync(force=True)
+        self.assertEqual(neg_pd_data["state"], "discharging")
+        self.assertEqual(neg_pd_data["remain_min"], 583)
+
         # Fallback to ecoflow_pd_remain_time when ems_*_remain_time is absent
         prom_pd = "\n".join([
             'ecoflow_pd_soc{device="D2"} 60',
