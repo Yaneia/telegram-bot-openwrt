@@ -532,22 +532,43 @@ class ServerlessRpcBridge:
                 self._seen_req_ids.popitem(last=False)
         return True
 
-    def _listen_loop(self) -> None:
+    def _new_listen_session(self) -> requests.Session:
         session = requests.Session()
         session.verify = self.verify_tls
         with self._listen_session_lock:
+            old = self._listen_session
             self._listen_session = session
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        return session
+
+    def _listen_loop(self) -> None:
+        session = self._new_listen_session()
         first_connect = True
+        backoff = 1.0
         try:
             while not self._stop_event.is_set():
-                since_param = "10s" if first_connect else "25s"
+                since_param = "15s" if first_connect else "60s"
                 stream_url = f"{self.relay_base}/{self.req_topic}/json?since={since_param}"
                 try:
                     with suppress_insecure_tls_warning(self.verify_tls):
-                        cm = session.get(stream_url, stream=True, timeout=(6, 50))
+                        cm = session.get(stream_url, stream=True, timeout=(6, 65))
                     with cm as resp:
                         if resp.status_code != 200:
-                            time.sleep(2)
+                            retry_after = parse_int(resp.headers.get("Retry-After"), min_val=1)
+                            wait_s = max(backoff, float(retry_after or (10.0 if resp.status_code == 429 else 2.0)))
+                            log.warning(
+                                "RPC stream HTTP %s from %s; reconnecting in %.1fs",
+                                resp.status_code,
+                                self.relay_base,
+                                wait_s,
+                            )
+                            session = self._new_listen_session()
+                            backoff = min(backoff * 2.0, 20.0)
+                            self._stop_event.wait(wait_s)
                             continue
                         first_connect = False
                         for raw_line in resp.iter_lines(decode_unicode=True):
@@ -555,6 +576,7 @@ class ServerlessRpcBridge:
                                 break
                             if not raw_line:
                                 continue
+                            backoff = 1.0
                             try:
                                 ev = json.loads(raw_line)
                             except ValueError:
@@ -589,8 +611,10 @@ class ServerlessRpcBridge:
                             )
                 except Exception as e:
                     if not self._stop_event.is_set():
-                        log.debug("RPC stream reconnect: %s", e)
-                        time.sleep(2)
+                        log.warning("RPC stream reconnect (%s); retrying in %.1fs", e, backoff)
+                        session = self._new_listen_session()
+                        self._stop_event.wait(backoff)
+                        backoff = min(backoff * 2.0, 20.0)
         finally:
             try:
                 session.close()

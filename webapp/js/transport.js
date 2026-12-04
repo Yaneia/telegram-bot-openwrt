@@ -120,6 +120,7 @@ export function waitForRpcReply(relayBase, resTopic, keyStr, timeoutMs = 18000, 
     pollTimers.push(setTimeout(pollOnce, 5500));
     pollTimers.push(setTimeout(pollOnce, 9500));
     pollTimers.push(setTimeout(pollOnce, 14000));
+    pollTimers.push(setTimeout(pollOnce, 16500));
   });
 }
 
@@ -207,7 +208,22 @@ export async function executeRpcCommand(cmdPayload, options = {}) {
       throw new Error(`Ошибка отправки команды (${postStatus})`);
     }
 
-    const res = await replyPromise;
+    // Re-publish the exact same encrypted packet (same req_id) once after 7.5s
+    // if no reply arrived yet: router deduplicates by req_id, so this safely
+    // recovers from transient ntfy.sh / SSE-stream reconnect drops.
+    let resendTimer = null;
+    if (replyTimeoutMs >= 10000) {
+      resendTimer = setTimeout(() => {
+        fetch(postUrl, { method: "POST", body: encryptedReq }).catch(() => {});
+      }, 7500);
+    }
+
+    let res;
+    try {
+      res = await replyPromise;
+    } finally {
+      if (resendTimer) clearTimeout(resendTimer);
+    }
     if (res.ok === false) {
       throw new Error(res.error || "Ошибка выполнения команды");
     }

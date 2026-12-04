@@ -1558,6 +1558,12 @@ def build_bot_application(runtime: BotRuntime):
         .token(runtime.bot_token)
         .post_init(post_init)
         .post_shutdown(post_shutdown)
+        .connect_timeout(20.0)
+        .read_timeout(20.0)
+        .write_timeout(20.0)
+        .pool_timeout(20.0)
+        .get_updates_connect_timeout(20.0)
+        .get_updates_read_timeout(30.0)
         .build()
     )
 
@@ -1619,7 +1625,9 @@ def main():
 
     app = build_bot_application(runtime)
     log.info("Bot is up.")
-    app.run_polling()
+    # bootstrap_retries=-1: keep retrying on startup network errors (e.g. DNS /
+    # WAN not ready yet at boot) instead of aborting and being respawned by procd.
+    app.run_polling(bootstrap_retries=-1)
 
 
 if __name__ == "__main__":
