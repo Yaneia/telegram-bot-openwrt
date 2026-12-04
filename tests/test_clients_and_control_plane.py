@@ -634,14 +634,14 @@ class FileLoggingTests(unittest.TestCase):
             path = bot_main.setup_file_logging({"dir": "log"}, d)
             self.assertEqual(path, os.path.join(d, "log", "bot.log"))
             logging.getLogger("httpx").info(
-                "POST https://api.telegram.org/bot8003639749:AAEj1IVKvkisfjwpoKzVzCLBJqGfvAmAYME/getMe"
+                "POST https://api.telegram.org/bot123456789:AAFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEF/getMe"
             )
             for h in logging.getLogger().handlers:
                 h.flush()
             with open(path, encoding="utf-8") as f:
                 content = f.read()
             self.assertIn("bot<redacted>", content)
-            self.assertNotIn("AAEj1IVKvkis", content)
+            self.assertNotIn("AAFAKEFAKEFAKE", content)
 
     def test_can_be_disabled(self):
         with tempfile.TemporaryDirectory() as d:
